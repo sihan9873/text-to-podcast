@@ -96,7 +96,7 @@ def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
     settings = Settings.from_env()
     database = Database(settings.database_url)
-    queues = {"all": None, "script": ("script",), "audio": ("audio", "voice_preview")}
+    queues = {"all": None, "script": ("script",), "audio": ("audio", "voice_preview", "sentence_preview")}
     try:
         Worker(database, settings, task_types=queues[args.queue]).run_forever()
     finally:

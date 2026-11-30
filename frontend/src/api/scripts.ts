@@ -11,6 +11,7 @@ import type {
   ScriptDetail,
   ScriptListItem,
   TaskAccepted,
+  VoiceConfig,
 } from './types';
 
 export interface ScriptListParams extends PaginationParams {
@@ -35,6 +36,18 @@ export const scriptsApi = {
   /** S-04 保存整份脚本 */
   save: (scriptId: string, body: SaveScriptRequest) =>
     http.put<ScriptDetail>(`/scripts/${scriptId}`, body),
+
+  annotate: (scriptId: string, body: ConfirmScriptRequest) =>
+    http.post<ScriptDetail>(`/scripts/${scriptId}/pronunciations`, body),
+
+  previewSentence: (scriptId: string, sentenceId: string, body: {
+    expected_script_version: number;
+    expected_edit_revision: number;
+    text: string;
+    spoken_text: string | null;
+    voice_config: VoiceConfig;
+  }, idempotencyKey: string) =>
+    http.post<TaskAccepted>(`/scripts/${scriptId}/sentences/${sentenceId}/preview`, body, idempotencyKey),
 
   /** S-05 保存单句修改 */
   patchSentence: (scriptId: string, sentenceId: string, body: PatchSentenceRequest) =>

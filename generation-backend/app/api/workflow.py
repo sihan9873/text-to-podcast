@@ -2,17 +2,20 @@
 from copy import deepcopy
 from typing import Annotated
 
-from fastapi import APIRouter, Path, Query, Request
-from pydantic import Field
+from fastapi import APIRouter, Path, Query, Request, Response
+from pydantic import Field, field_validator
 from sqlalchemy import func, select
 
-from app.api.dependencies import SessionDep, UserDep
+from app.api.dependencies import IdempotencyDep, SessionDep, UserDep
 from app.core.common import BusinessError, envelope, iso
 from app.db.database import transaction
 from app.db.models import Asset, AudioVersion, Script, ScriptRole, ScriptSentence, Task
-from app.schemas import ConfirmScript, Id, Input
+from app.integrations.contracts import GeneratedSentence, Pronunciation
+from app.integrations.local_llm import LocalLLMClient, script_config
+from app.schemas import ConfirmScript, Envelope, Id, Input, ScriptView, TaskAccepted
 from app.services.views import owned_project, owned_script, script_view, task_view
 from app.api.role_management import validate_voice
+from app.services.voices import submit_sentence_preview
 
 router = APIRouter(prefix="/api/v1", tags=["工作流"])
 PathId = Annotated[int, Path(gt=0)]
@@ -28,13 +31,26 @@ class SavedRole(Input):
     voice_config: dict
 
 
-class SavedSentence(Input):
+class SpokenSentence(Input):
+    text: str = Field(min_length=1, max_length=1000)
+    spoken_text: str | None = Field(default=None, min_length=1, max_length=1000)
+
+    @field_validator("text", "spoken_text")
+    @classmethod
+    def nonblank(cls, value):
+        if value is not None and not value.strip():
+            raise ValueError("台词和朗读替换不能全为空白")
+        return value
+
+
+class SavedSentence(SpokenSentence):
     sentence_id: Id
     sequence: int = Field(ge=1)
     role_id: Id
-    text: str = Field(min_length=1, max_length=1000)
     speed: float | None = None
     extra_params: dict = Field(default_factory=dict)
+    # Full script views can be sent back by a caller. Annotation data is server-owned.
+    pronunciations: list[Pronunciation] | None = Field(default=None, max_length=1000)
 
 
 class SaveScript(ConfirmScript):
@@ -42,6 +58,10 @@ class SaveScript(ConfirmScript):
     summary: str | None = Field(default=None, max_length=2000)
     roles: list[SavedRole] = Field(min_length=1, max_length=8)
     sentences: list[SavedSentence] = Field(min_length=1, max_length=5000)
+
+
+class SentencePreview(ConfirmScript, SpokenSentence):
+    voice_config: dict | None = None
 
 
 def revision_script(session, user, script_id, body):
@@ -81,10 +101,11 @@ def save(script_id: PathId, body: SaveScript, request: Request, session: Session
         roles = session.scalars(select(ScriptRole).where(ScriptRole.script_id == script.id)).all()
         sentences = session.scalars(select(ScriptSentence).where(ScriptSentence.script_id == script.id)).all()
         role_map, sentence_map = {r.id: r for r in roles}, {s.id: s for s in sentences}
+        text_limit = 100000 if script.llm_snapshot.get("generation_mode") == "verbatim" else 5000
         if (len(body.roles) != len(role_map) or {r.role_id for r in body.roles} != set(role_map)
             or len(body.sentences) != len(sentence_map) or {s.sentence_id for s in body.sentences} != set(sentence_map)
             or {s.sequence for s in body.sentences} != set(range(1, len(sentences)+1))
-            or sum(len(s.text) for s in body.sentences) > (100000 if script.llm_snapshot.get("generation_mode") == "verbatim" else 5000) or not body.title.strip()):
+            or sum(len(s.text) for s in body.sentences) > text_limit or not body.title.strip()):
             raise BusinessError("INVALID_INPUT", "请保持角色、句子与顺序完整，台词总长超过当前模式上限", 422)
         for role in body.roles:
             original = role_map[role.role_id]
@@ -97,11 +118,59 @@ def save(script_id: PathId, body: SaveScript, request: Request, session: Session
             original = sentence_map[item.sentence_id]
             if item.sequence != original.sequence or item.role_id not in role_map or not item.text.strip() or item.extra_params or item.speed not in (None, 1.0):
                 raise BusinessError("INVALID_AUDIO_PARAMS", "台词、角色、语速或顺序无效", 422)
+            if "spoken_text" in item.model_fields_set:
+                original.spoken_text = item.spoken_text if item.spoken_text != item.text else None
+            elif original.text != item.text:
+                original.spoken_text = None
+            if original.text != item.text:
+                original.pronunciation_hints = None
             original.text, original.role_id, original.speed = item.text, item.role_id, item.speed
+        if sum(len(s.spoken_text or s.text) for s in sentences) > text_limit:
+            raise BusinessError("INVALID_AUDIO_PARAMS", "含朗读替换的台词总长超过当前模式上限", 422)
         script.title, script.summary = body.title.strip(), body.summary
         script.edit_revision += 1
         session.flush()
         return envelope(request, script_view(session, script))
+
+
+@router.post("/scripts/{script_id}/pronunciations", response_model=Envelope[ScriptView])
+def annotate_script(script_id: PathId, body: ConfirmScript, request: Request, session: SessionDep, user: UserDep):
+    def draft_and_sentences():
+        script, _ = revision_script(session, user, script_id, body)
+        if script.status != "draft":
+            raise BusinessError("SCRIPT_LOCKED", "已确认脚本需先取消确认")
+        sentences = session.scalars(select(ScriptSentence).where(ScriptSentence.script_id == script.id)
+                                    .order_by(ScriptSentence.sequence)).all()
+        return script, sentences
+
+    with transaction(session):
+        _, sentences = draft_and_sentences()
+        lines = [GeneratedSentence(role_key=str(line.role_id), text=line.text) for line in sentences]
+    settings = request.app.state.settings
+    annotated = LocalLLMClient(script_config(settings)).annotate(lines)
+
+    # The script can be edited or confirmed while the annotation service runs.
+    with transaction(session):
+        script, sentences = draft_and_sentences()
+        for sentence, line in zip(sentences, annotated, strict=True):
+            previous = (sentence.pronunciation_hints or {}).get("spoken_text")
+            if sentence.spoken_text is None or sentence.spoken_text == previous:
+                sentence.spoken_text = line.spoken_text if line.spoken_text != line.text else None
+            sentence.pronunciation_hints = line.pronunciation_hints()
+        script.edit_revision += 1
+        session.flush()
+        return envelope(request, script_view(session, script))
+
+
+@router.post("/scripts/{script_id}/sentences/{sentence_id}/preview", status_code=202, response_model=Envelope[TaskAccepted])
+def preview_sentence(script_id: PathId, sentence_id: PathId, body: SentencePreview, request: Request,
+                     response: Response, session: SessionDep, user: UserDep, key: IdempotencyDep):
+    data, response.status_code = submit_sentence_preview(
+        session, user, script_id, sentence_id, body, key, request.app.state.settings, validate_voice,
+    )
+    response.headers["Location"] = data["status_url"]
+    response.headers["Retry-After"] = "1"
+    return envelope(request, data)
 
 
 @router.post("/scripts/{script_id}/unconfirm")
@@ -122,6 +191,8 @@ def list_tasks(project_id: PathId, request: Request, session: SessionDep, user: 
                task_type: str | None = None, audio_version_id: int | None = None):
     owned_project(session, project_id, user)
     conditions = [Task.project_id == project_id, Task.user_id == user]
+    if task_type is None:
+        conditions.append(Task.task_type.in_(("script", "audio")))
     for field, value in ((Task.status, status), (Task.task_type, task_type), (Task.audio_version_id, audio_version_id)):
         if value is not None:
             conditions.append(field == value)

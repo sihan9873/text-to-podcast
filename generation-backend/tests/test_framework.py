@@ -1,5 +1,8 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
+from email.message import Message
+from io import BytesIO
+import json
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
@@ -16,6 +19,7 @@ from app.db.models import Asset, Project, Script, SourceChunk, Task, User
 from app.db.seed import ROLE_ID
 from app.integrations import mock
 from app.integrations.contracts import GeneratedScript
+from app.integrations.local_llm import LocalLLMScriptGenerator
 from app.jobs import repository
 from app.jobs.handlers import publish_script
 from app.main import create_app
@@ -96,6 +100,34 @@ def test_complete_flow_download_and_range(env):
     project = e.client.get(f"/api/v1/projects/{pid}").json()["data"]
     assert project["active_tasks"] == []
     assert project["latest_audio"]["status"] == "ready"
+
+
+def test_generated_pronunciation_reaches_the_audio_snapshot(env):
+    text, spoken_text = "单老师正在和大家交流。", "善老师正在和大家交流。"
+    script = {"title": "访谈", "summary": "访谈开场", "sentences": [
+        {"role_key": "host", "text": text, "spoken_text": spoken_text,
+         "pronunciations": [{"index": 0, "character": "单", "pinyin": "shan4"}]},
+        {"role_key": "host", "text": "大家好。"},
+    ]}
+    reply = BytesIO(json.dumps({"model_id": "test-model", "simulated": False, "script": script}).encode())
+    reply.headers = Message()
+    reply.headers["Content-Type"] = "application/json"
+    env.worker.script_generator = LocalLLMScriptGenerator(
+        {"base_url": "http://127.0.0.1:8003", "model_id": "test-model", "timeout_seconds": 10,
+         "max_new_tokens": 256}, opener=SimpleNamespace(open=lambda *_args, **_kwargs: reply),
+    )
+    pid = create_project(env)
+    sid = generate_script(env, pid, confirm=True)
+    sentences = env.client.get(f"/api/v1/scripts/{sid}").json()["data"]["sentences"]
+    assert [(line["text"], line["spoken_text"]) for line in sentences] == [(text, spoken_text), ("大家好。", None)]
+    assert sentences[0]["pronunciations"] == script["sentences"][0]["pronunciations"]
+    assert sentences[1]["pronunciations"] == []
+
+    accepted = submit_audio(env, pid, sid)
+    assert accepted.status_code == 202, accepted.text
+    with env.db.sessions() as session:
+        task = session.get(Task, accepted.json()["data"]["task_id"])
+        assert task.input_snapshot["script"]["sentences"] == sentences
 
 
 def test_source_is_immutable_and_nonblank(env):

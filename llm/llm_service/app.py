@@ -5,12 +5,14 @@ import os
 from pathlib import Path
 import re
 import threading
-from typing import Literal
+from typing import Annotated, Literal
 
 from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+
+from llm_service.pronunciation import annotate_sentence
 
 ROOT = Path(__file__).resolve().parents[1]
 MODEL_ID = "Qwen/Qwen2.5-0.5B-Instruct"
@@ -60,6 +62,17 @@ class GenerateRequest(Input):
 class Sentence(Input):
     role_key: str
     text: str = Field(min_length=1, max_length=1000)
+
+
+class AnnotateRequest(Input):
+    texts: list[Annotated[str, Field(min_length=1, max_length=1000)]] = Field(min_length=1, max_length=200)
+
+    @field_validator("texts")
+    @classmethod
+    def total_length(cls, texts):
+        if sum(map(len, texts)) > 5000:
+            raise ValueError("台词总长度不可超过5000字符")
+        return texts
 
 
 class Script(Input):
@@ -207,6 +220,10 @@ def create_app(generator=None):
     def models():
         return {"models": [item.info() for item in engines.values()]}
 
+    @app.post("/v1/pronunciations/annotate")
+    def annotate(request: AnnotateRequest):
+        return {"sentences": [annotate_sentence(text) for text in request.texts]}
+
     @app.post("/v1/scripts/generate")
     def generate(request: GenerateRequest):
         if not service_lock.acquire(blocking=False):
@@ -221,9 +238,12 @@ def create_app(generator=None):
                     gc.collect()
                     if torch.cuda.is_available():
                         torch.cuda.empty_cache()
-            return selected.generate(request)
+            result = selected.generate(request)
         finally:
             service_lock.release()
+        script = result["script"]
+        sentences = [{**line, **annotate_sentence(line["text"])} for line in script["sentences"]]
+        return {**result, "script": {**script, "sentences": sentences}}
 
     return app
 

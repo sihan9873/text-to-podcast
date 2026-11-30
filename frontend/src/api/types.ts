@@ -23,7 +23,7 @@ export interface PaginationParams {
 /** 异步任务受理返回 */
 export interface TaskAccepted {
   task_id: string;
-  task_type: 'script' | 'audio' | 'voice_preview';
+  task_type: 'script' | 'audio' | 'voice_preview' | 'sentence_preview';
   audio_action: 'preview' | 'full' | 'regenerate' | null;
   status: 'queued' | 'running' | 'succeeded' | 'failed';
   script_id: string | null;
@@ -244,11 +244,19 @@ export interface ScriptRole {
   voice_config: VoiceConfig;
 }
 
+export interface Pronunciation {
+  index: number;
+  character: string;
+  pinyin: string;
+}
+
 export interface ScriptSentence {
   sentence_id: string;
   sequence: number;
   role_id: string;
   text: string;
+  spoken_text?: string | null;
+  pronunciations?: Pronunciation[];
   speed: number | null;
   extra_params: Record<string, unknown>;
 }
@@ -312,6 +320,7 @@ export interface SaveScriptRequest {
     sequence: number;
     role_id: string;
     text: string;
+    spoken_text?: string | null;
     speed: number | null;
     extra_params: Record<string, unknown>;
   }[];
@@ -464,7 +473,7 @@ export type TaskStatus = 'queued' | 'running' | 'succeeded' | 'failed';
 export interface TaskDetail {
   task_id: string;
   project_id: string | null;
-  task_type: 'script' | 'audio' | 'voice_preview';
+  task_type: 'script' | 'audio' | 'voice_preview' | 'sentence_preview';
   audio_action: AudioAction | null;
   script_id: string | null;
   audio_version_id: string | null;

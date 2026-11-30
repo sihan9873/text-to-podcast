@@ -33,7 +33,7 @@ def roles(request: Request, session: SessionDep, user: UserDep,
 
 def file_response(asset_id, request, session, user, download):
     asset = session.get(Asset, asset_id)
-    if asset is None or asset.user_id != user or asset.status != "ready" or asset.kind not in ("full_audio", "voice_preview"):
+    if asset is None or asset.user_id != user or asset.status != "ready" or asset.kind not in ("full_audio", "voice_preview", "sentence_preview"):
         raise BusinessError("RESOURCE_NOT_FOUND", "音频不存在", 404)
     path = request.app.state.storage.readable(asset.object_key)
     if path.stat().st_size != asset.size_bytes:

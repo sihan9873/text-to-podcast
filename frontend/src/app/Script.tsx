@@ -6,6 +6,9 @@ import { GenerationEstimate, EstimateNotes, useGenerationConfirmation } from "@/
 import { StatusBadge } from "@/components/common/StatusBadge"
 import { TextProcessor, LANGUAGE_LABELS, estimateScriptDuration } from '@/lib/textProcessor'
 import { RoleVoiceEditorDialog, type RoleDraft } from '@/components/audio/RoleVoiceEditorDialog'
+import { SentencePronunciation } from '@/components/audio/SentencePronunciation'
+import { SentencePinyin } from '@/components/audio/SentencePinyin'
+import { useQuery } from '@tanstack/react-query'
 
 import {
   CaseSensitive, ReplaceAll, Mic, Search, PanelLeftClose, PanelLeftOpen, Save, Undo2, Volume2, X,
@@ -37,6 +40,7 @@ import {
   audioApi,
   newIdempotencyKey,
   projectsApi,
+  configApi,
 
   ApiError,
   type ScriptDetail,
@@ -294,6 +298,8 @@ export default function ScriptPage({
     Record<string, string>
   >({})
   const [draftRoles, setDraftRoles] = React.useState<RoleDraft[]>([])
+  const [spokenDrafts, setSpokenDrafts] = React.useState<Record<string, string>>({})
+  const { data: capabilities } = useQuery({ queryKey: ["capabilities"], queryFn: configApi.capabilities })
   const [draftTitle, setDraftTitle] = React.useState("")
   const [searchQuery, setSearchQuery] = React.useState("")
   const [replacement, setReplacement] = React.useState("")
@@ -301,6 +307,7 @@ export default function ScriptPage({
   const [replaceNotice, setReplaceNotice] = React.useState("")
   const [draftSummary, setDraftSummary] = React.useState("")
   const [saving, setSaving] = React.useState(false)
+  const [annotating, setAnnotating] = React.useState(false)
   const [confirming, setConfirming] = React.useState(false)
   const [voiceEditorReset, setVoiceEditorReset] = React.useState(0)
 
@@ -326,6 +333,7 @@ export default function ScriptPage({
         Object.fromEntries(s.sentences.map((x) => [x.sentence_id, x.text])),
       )
       setDraftRoles(s.roles.map(toRoleDraft))
+      setSpokenDrafts(Object.fromEntries(s.sentences.map(x => [x.sentence_id, x.spoken_text ?? ""])))
       setVoiceEditorReset(v => v + 1)
     } catch (e) {
       if (seq !== loadSeq.current) return
@@ -346,7 +354,8 @@ export default function ScriptPage({
     if (draftTitle !== script.title) return true
     if ((draftSummary || null) !== script.summary) return true
     if (
-      script.sentences.some((s) => (draftSentences[s.sentence_id] ?? s.text).trim() !== s.text.trim())
+      script.sentences.some((s) => (draftSentences[s.sentence_id] ?? s.text) !== s.text
+        || (spokenDrafts[s.sentence_id]?.trim() ?? "") !== (s.spoken_text?.trim() ?? ""))
     )
       return true
     if (script.roles.length !== draftRoles.length) return true
@@ -357,7 +366,7 @@ export default function ScriptPage({
       if ((d.description || null) !== orig.description) return true
       return !voiceConfigEqual(d.voice_config, orig.voice_config)
     })
-  }, [script, draftTitle, draftSummary, draftSentences, draftRoles])
+  }, [script, draftTitle, draftSummary, draftSentences, draftRoles, spokenDrafts])
 
   const isEditable = script?.editable === true && script.status === "draft"
   const searchResults = React.useMemo(() => {
@@ -371,15 +380,15 @@ export default function ScriptPage({
     return { sentences, count }
   }, [script, draftSentences, searchQuery, caseSensitive])
   const replaceAll = () => {
-    if (!script || !isEditable || saving || confirming || !searchQuery || !searchResults.count) return
+    if (!script || !isEditable || saving || confirming || annotating || !searchQuery || !searchResults.count) return
     if (!window.confirm(`将替换 ${searchResults.sentences.length} 句中的 ${searchResults.count} 处匹配，确定？`)) return
-    setDraftSentences(previous => {
-      const next = { ...previous }
-      for (const sentence of script.sentences) {
-        next[sentence.sentence_id] = replaceSentenceMatches(previous[sentence.sentence_id] ?? sentence.text, searchQuery, replacement, caseSensitive)
-      }
-      return next
+    const changes = searchResults.sentences.flatMap(sentence => {
+      const text = draftSentences[sentence.sentence_id] ?? sentence.text
+      const updated = replaceSentenceMatches(text, searchQuery, replacement, caseSensitive)
+      return updated === text ? [] : [[sentence.sentence_id, updated] as const]
     })
+    setDraftSentences(previous => ({ ...previous, ...Object.fromEntries(changes) }))
+    setSpokenDrafts(previous => ({ ...previous, ...Object.fromEntries(changes.map(([id]) => [id, ""])) }))
     setReplaceNotice(`已处理 ${searchResults.sentences.length} 句中的 ${searchResults.count} 处匹配，请保存修改。`)
   }
   const deferredSentences = React.useDeferredValue(draftSentences)
@@ -410,7 +419,7 @@ export default function ScriptPage({
 
   // ---------- 保存整份（S-04） ----------
   const handleSave = async () => {
-    if (!script || saving || confirming) return
+    if (!script || saving || confirming || annotating) return
     if (!draftTitle.trim() || script.sentences.some(s => !(draftSentences[s.sentence_id] ?? s.text).trim())) {
       setNotice({ text: "标题和句子不能为空", kind: "error" })
       return
@@ -434,7 +443,8 @@ export default function ScriptPage({
           sentence_id: s.sentence_id,
           sequence: s.sequence,
           role_id: s.role_id,
-          text: (draftSentences[s.sentence_id] ?? s.text).trim(),
+          text: draftSentences[s.sentence_id] ?? s.text,
+          spoken_text: spokenDrafts[s.sentence_id]?.trim() || null,
           speed: s.speed,
           extra_params: s.extra_params,
         })),
@@ -448,6 +458,7 @@ export default function ScriptPage({
         ),
       )
       setDraftRoles(updated.roles.map(toRoleDraft))
+      setSpokenDrafts(Object.fromEntries(updated.sentences.map(x => [x.sentence_id, x.spoken_text ?? ""])))
       setVoiceEditorReset(v => v + 1)
     } catch (e) {
       reportError(e, "保存失败")
@@ -456,8 +467,28 @@ export default function ScriptPage({
     }
   }
 
+  const annotateScript = async () => {
+    if (!script || !isEditable || isDirty || saving || confirming || annotating) return
+    setAnnotating(true)
+    setNotice(null)
+    try {
+      const updated = await scriptsApi.annotate(scriptId, {
+        expected_script_version: script.version,
+        expected_edit_revision: script.edit_revision,
+      })
+      setScript(updated)
+      setSpokenDrafts(Object.fromEntries(updated.sentences.map(line => [line.sentence_id, line.spoken_text ?? ""])))
+      const found = updated.sentences.some(line => line.pronunciations?.length)
+      setNotice({ kind: "info", text: found ? "多音字标注已更新" : "本脚本没有需要标注的多音字" })
+    } catch (e) {
+      reportError(e, "多音字标注失败")
+    } finally {
+      setAnnotating(false)
+    }
+  }
+
   const toggleConfirm = async (action: "confirm" | "unconfirm") => {
-    if (!script || saving || confirming || generatingAudio || isDirty) return
+    if (!script || saving || annotating || confirming || generatingAudio || isDirty) return
     setConfirming(true)
     setNotice(null)
     try {
@@ -469,6 +500,10 @@ export default function ScriptPage({
 
   const handleSentenceChange = React.useCallback((id: string, text: string) => {
     setDraftSentences(prev => ({ ...prev, [id]: text }))
+    setSpokenDrafts(prev => prev[id] ? { ...prev, [id]: "" } : prev)
+  }, [])
+  const handleSpokenChange = React.useCallback((id: string, text: string) => {
+    setSpokenDrafts(prev => ({ ...prev, [id]: text }))
   }, [])
   React.useEffect(() => {
     if (!isDirty) return
@@ -480,7 +515,7 @@ export default function ScriptPage({
     const h = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
         e.preventDefault()
-        if (isDirty && !saving && !confirming && isEditable) void handleSave()
+        if (isDirty && !saving && !confirming && !annotating && isEditable) void handleSave()
       }
     }
     window.addEventListener("keydown", h)
@@ -493,7 +528,7 @@ export default function ScriptPage({
 
   const copyDraft = async () => {
     try {
-      await navigator.clipboard.writeText(JSON.stringify({ title: draftTitle, summary: draftSummary, roles: draftRoles, sentences: draftSentences }, null, 2))
+      await navigator.clipboard.writeText(JSON.stringify({ title: draftTitle, summary: draftSummary, roles: draftRoles, sentences: draftSentences, spokenTexts: spokenDrafts }, null, 2))
       setNotice({ text: "草稿已复制，当前修改仍保留", kind: "info" })
     } catch { setNotice({ text: "复制失败，草稿仍保留，请手动复制", kind: "error", conflict: true }) }
   }
@@ -553,6 +588,7 @@ const discardDrafts = () => {
   setDraftSummary(script.summary ?? "")
   setDraftSentences(Object.fromEntries(script.sentences.map(x => [x.sentence_id, x.text])))
   setDraftRoles(script.roles.map(toRoleDraft))
+  setSpokenDrafts(Object.fromEntries(script.sentences.map(line => [line.sentence_id, line.spoken_text ?? ""])))
   setVoiceEditorReset(v => v + 1)
 }
 
@@ -560,6 +596,11 @@ const actions = (
   <div className="flex flex-wrap items-center gap-2">
     {isEditable && (
       <>
+        {capabilities?.pronunciation_annotation && <AppButton variant="outline" size="sm"
+          onClick={() => void annotateScript()} disabled={isDirty || saving || confirming || annotating}
+          title={isDirty ? "请先保存脚本再重新标注" : undefined}>
+          {annotating && <Loader2 className="animate-spin" />}重新标注多音字
+        </AppButton>}
         <AppButton variant="ghost" size="sm" onClick={discardDrafts} disabled={!isDirty || saving}>
           <Undo2 />放弃
         </AppButton>
@@ -572,7 +613,7 @@ const actions = (
     )}
     {script.status === "draft" && (
       <AppButton size="sm" variant={isDirty ? "outline" : "primary"}
-        onClick={() => void toggleConfirm("confirm")} disabled={confirming || saving || isDirty}
+        onClick={() => void toggleConfirm("confirm")} disabled={confirming || saving || annotating || isDirty}
         title={isDirty ? "请先保存修改再确认" : "确认后将锁定脚本，并可生成音频"}>
         {confirming ? <Loader2 className="animate-spin" /> : <Lock />}确认脚本
       </AppButton>
@@ -727,7 +768,7 @@ const actions = (
   <RoleVoiceEditorDialog
     key={voiceEditorReset}
     inline
-    disabled={!isEditable || saving || confirming}
+    disabled={!isEditable || saving || confirming || annotating}
     roles={draftRoles}
     applyLabel="应用到草稿"
     onClose={() => setVoiceEditorReset(v => v + 1)}
@@ -784,7 +825,7 @@ const actions = (
         <input id="replace-input" value={replacement}
           onChange={e => { setReplacement(e.target.value); setReplaceNotice("") }}
           placeholder="留空则删除匹配内容" className={inputClass} />
-        <AppButton size="sm" className="w-full" disabled={!searchResults.count || saving || confirming} onClick={replaceAll}>
+        <AppButton size="sm" className="w-full" disabled={!searchResults.count || saving || confirming || annotating} onClick={replaceAll}>
           <ReplaceAll />
           全部替换{searchResults.count ? `（${searchResults.count}）` : ""}
         </AppButton>
@@ -892,10 +933,10 @@ const actions = (
             {isEditable ? (
 <div className="space-y-1">
   <input value={draftTitle} onChange={e => setDraftTitle(e.target.value)} placeholder="脚本标题"
-    aria-label="脚本标题" disabled={saving || confirming} aria-invalid={!draftTitle.trim()}
+    aria-label="脚本标题" disabled={saving || confirming || annotating} aria-invalid={!draftTitle.trim()}
     className={cn(ghostInput, "py-1.5 text-xl font-semibold tracking-tight aria-[invalid=true]:ring-2 aria-[invalid=true]:ring-destructive/40")} />
   <textarea value={draftSummary} onChange={e => setDraftSummary(e.target.value)} placeholder="添加简介（可选）"
-    aria-label="脚本简介" disabled={saving || confirming} rows={2}
+    aria-label="脚本简介" disabled={saving || confirming || annotating} rows={2}
     className={cn(ghostInput, "resize-none py-1 text-sm leading-relaxed text-muted-foreground")} />
 </div>
             ) : (
@@ -919,8 +960,14 @@ const actions = (
                     role={draftRoles.find((r) => r.role_id === sentence.role_id)}
                     toneIndex={roleToneIndex.get(sentence.role_id) ?? 0}
                     value={draftSentences[sentence.sentence_id] ?? sentence.text}
-                    readOnly={!isEditable || saving || confirming}
+                    readOnly={!isEditable || saving || confirming || annotating}
                     onChange={handleSentenceChange}
+                    scriptId={scriptId}
+                    scriptVersion={script.version}
+                    revision={script.edit_revision}
+                    canPreview={capabilities?.sentence_preview === true}
+                    spokenText={spokenDrafts[sentence.sentence_id] ?? ""}
+                    onSpokenChange={handleSpokenChange}
                   />
                 ))
               )}
@@ -965,6 +1012,12 @@ const SentenceRow = React.memo(function SentenceRow({
   value,
   readOnly,
   onChange,
+  scriptId,
+  scriptVersion,
+  revision,
+  canPreview,
+  spokenText,
+  onSpokenChange,
 }: {
   sentence: ScriptSentence
   role: RoleDraft | undefined
@@ -972,6 +1025,12 @@ const SentenceRow = React.memo(function SentenceRow({
   value: string
   readOnly: boolean
   onChange: (sentenceId: string, text: string) => void
+  scriptId: string
+  scriptVersion: number
+  revision: number
+  canPreview: boolean
+  spokenText: string
+  onSpokenChange: (sentenceId: string, text: string) => void
 }) {
   const tone = role ? roleTone(toneIndex) : null
   const isEmpty = !readOnly && value.trim().length === 0
@@ -1080,6 +1139,14 @@ const SentenceRow = React.memo(function SentenceRow({
         </div>
 
         <GrammarCheck text={value} disabled={readOnly} {...grammar} onChange={changeText} />
+        {value === sentence.text && !!sentence.pronunciations?.length && (
+          <SentencePinyin text={value} pronunciations={sentence.pronunciations} />
+        )}
+        {canPreview && role && (
+          <SentencePronunciation scriptId={scriptId} sentenceId={sentence.sentence_id}
+            scriptVersion={scriptVersion} revision={revision} text={value} spokenText={spokenText}
+            voice={role.voice_config} readOnly={readOnly} onChange={onSpokenChange} />
+        )}
 
         {/* 仅在编辑且聚焦/出错时显示，避免常驻噪音 */}
         {!readOnly && (

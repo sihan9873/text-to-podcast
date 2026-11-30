@@ -164,11 +164,15 @@ class LocalTTSAudioGenerator:
             sentences = sorted(snapshot["script"]["sentences"], key=lambda s: s["sequence"])
             if not sentences or len({s["sequence"] for s in sentences}) != len(sentences):
                 raise ValueError("empty or duplicate sequence")
-            if sum(len(s["text"]) for s in sentences) > (100000 if snapshot.get("generation_mode") == "verbatim" else 5000):
+            text_limit = 100000 if snapshot.get("generation_mode") == "verbatim" else 5000
+            if (sum(len(s["text"]) for s in sentences) > text_limit
+                or sum(len(s.get("spoken_text") or s["text"]) for s in sentences) > text_limit):
                 raise ValueError("script too long")
             prepared = []
             for sentence in sentences:
-                text = sentence["text"]
+                text = sentence.get("spoken_text")
+                if text is None:
+                    text = sentence["text"]
                 if not isinstance(text, str) or not text.strip() or not 1 <= len(text) <= 1000:
                     raise ValueError("invalid text")
                 if type(sentence["sequence"]) is not int or sentence["sequence"] < 1:

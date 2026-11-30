@@ -1,4 +1,6 @@
 """Mode semantics and presenter/model selection regressions."""
+from dataclasses import replace
+
 import pytest
 from sqlalchemy import select
 
@@ -7,7 +9,7 @@ from app.core.config import Settings
 from app.db.seed import ensure_presenters
 from app.db.models import RoleProfile
 from app.integrations.local_llm import (
-    VerbatimScriptGenerator, CoherentLongDocumentScriptGenerator,
+    VerbatimScriptGenerator, CoherentLongDocumentScriptGenerator, LocalLLMClient,
     LocalLLMScriptGenerator, script_generator_for_snapshot,
 )
 from test_coherent_long_document import CONFIG, FakeClient, snapshot
@@ -18,6 +20,7 @@ from test_framework import env, create_project
 def test_verbatim_reconstructs_source_exactly(source):
     data = snapshot(source)
     data["generation_mode"] = "verbatim"
+    data["llm_config"] = {"provider": "mock"}
     result = script_generator_for_snapshot(data).generate(data)
     assert "".join(s.text for s in result.sentences) == source
     assert all(s.text.strip() and len(s.text) <= 1000 for s in result.sentences)
@@ -99,3 +102,55 @@ def test_verbatim_worker_publish_confirm_and_audio_snapshot(env):
 def test_verbatim_rejects_unrepresentable_whitespace():
     with pytest.raises(BusinessError, match="连续空白"):
         VerbatimScriptGenerator().generate(snapshot("甲。" + " " * 3000 + "乙"))
+
+
+def test_verbatim_annotations_and_refresh_preserve_manual_corrections(env, monkeypatch):
+    from app.worker import Worker
+
+    source = "一行行，行行行。"
+    replacement = "一航刑，航航刑。"
+    marks = [{"index": index, "character": "行", "pinyin": reading}
+             for index, reading in [(1, "hang2"), (2, "xing2"), (4, "hang2"), (5, "hang2"), (6, "xing2")]]
+    calls = []
+
+    def post(_self, path, payload, _timeout):
+        calls.append(path)
+        assert payload == {"texts": [source]}
+        return {"sentences": [{"pronunciations": marks, "spoken_text": replacement}]}
+
+    monkeypatch.setattr(LocalLLMClient, "_post", post)
+    settings = replace(env.settings, llm_provider="local_http")
+    env.app.state.settings = settings
+    pid = create_project(env, text=False)
+    assert env.client.put(f"/api/v1/projects/{pid}/source", json={"text": source}).status_code == 200
+    response = env.client.post(f"/api/v1/projects/{pid}/script/generate", headers={"Idempotency-Key": "annotated-verbatim"},
+        json={"roles": [{"profile_id": 1, "role_key": "host"}], "generation_mode": "verbatim"})
+    assert response.status_code == 202, response.text
+    assert Worker(env.db, settings).run_once()
+    task = env.client.get(response.json()["data"]["status_url"]).json()["data"]
+    assert task["status"] == "succeeded", task
+    url = f'/api/v1/scripts/{task["result"]["script_id"]}'
+    script = env.client.get(url).json()["data"]
+    line = script["sentences"][0]
+    assert (line["text"], line["spoken_text"], line["pronunciations"]) == (source, replacement, marks)
+
+    body = {"expected_script_version": 1, "expected_edit_revision": 1, "title": script["title"],
+            "roles": [{k: v for k, v in role.items() if k != "profile_id"} for role in script["roles"]],
+            "sentences": [{**line, "spoken_text": "一航形，航航形。"}]}
+    saved = env.client.put(url, json=body)
+    assert saved.status_code == 200, saved.text
+    revision = {"expected_script_version": 1, "expected_edit_revision": 2}
+    refreshed = env.client.post(f"{url}/pronunciations", json=revision)
+    assert refreshed.status_code == 200, refreshed.text
+    result = refreshed.json()["data"]
+    assert result["edit_revision"] == 3
+    assert result["sentences"][0]["spoken_text"] == "一航形，航航形。"
+    assert result["sentences"][0]["pronunciations"] == marks
+    assert env.client.post(f"{url}/pronunciations", json=revision).status_code == 409
+    assert calls == ["/v1/pronunciations/annotate"] * 2
+
+    body["expected_edit_revision"] = 3
+    body["sentences"] = [{**line, "text": "换一条台词。", "spoken_text": None}]
+    updated = env.client.put(url, json=body)
+    assert updated.status_code == 200, updated.text
+    assert updated.json()["data"]["sentences"][0]["pronunciations"] == []

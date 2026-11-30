@@ -504,6 +504,11 @@ export default function ProjectPage({ projectId, onNavigate }: ProjectPageProps)
           <div className="flex items-center justify-between">
             <h2 className="text-lg font-semibold">脚本版本</h2>
             <div className="flex items-center gap-2">
+              {project.current_script && (
+                <AppButton size="sm" variant="outline" onClick={() => onNavigate(`/projects/${projectId}/scripts/${project.current_script?.script_id}`)}>
+                  查看最新脚本
+                </AppButton>
+              )}
               <span className="text-xs text-muted-foreground">
                 {scripts.length} 个版本
               </span>
@@ -597,7 +602,7 @@ export default function ProjectPage({ projectId, onNavigate }: ProjectPageProps)
                             )
                           }
                         >
-                          查看
+                          查看脚本
                         </AppButton>
                       </td>
                     </tr>

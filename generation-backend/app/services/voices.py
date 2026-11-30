@@ -13,9 +13,9 @@ from sqlalchemy import func, select
 
 from app.core.common import BusinessError, iso, new_token
 from app.db.database import transaction
-from app.db.models import Asset, Task, User, VoiceProfile, VoiceVersion
+from app.db.models import Asset, ScriptRole, ScriptSentence, Task, User, VoiceProfile, VoiceVersion
 from app.integrations.local_tts import LocalTTSAudioGenerator, audio_config
-from app.services.views import accepted
+from app.services.views import accepted, owned_script
 
 MAX_UPLOAD = 10 * 1024 * 1024
 
@@ -159,6 +159,49 @@ def prepare_clones(session, user_id, script, settings):
     return references
 
 
+def preview_capacity(session, user_id, settings):
+    queued = select(func.count()).select_from(Task).where(Task.status.in_(["queued", "running"]))
+    if session.scalar(queued.where(Task.user_id == user_id)) >= 2 or session.scalar(queued) >= settings.max_pending_tasks:
+        raise BusinessError("QUEUE_FULL", "已有生成任务，请等待完成后再试听", 429)
+
+
+def submit_sentence_preview(session, user_id, script_id, sentence_id, body, key, settings, validate_voice):
+    if settings.audio_provider != "local_http" or settings.tts_engine_id == "mock":
+        raise BusinessError("TTS_UNSUPPORTED_FEATURE", "当前部署未启用逐句试听", 422)
+    signature = json.dumps({"script_id": script_id, "sentence_id": sentence_id, "body": body.model_dump()}, sort_keys=True)
+    digest = hashlib.sha256(signature.encode()).hexdigest()
+    with transaction(session):
+        session.scalar(select(User).where(User.id == user_id).with_for_update())
+        script = owned_script(session, script_id, user_id)
+        existing = session.scalar(select(Task).where(Task.user_id == user_id, Task.idempotency_key == key))
+        if existing:
+            if existing.request_hash != digest:
+                raise BusinessError("IDEMPOTENCY_CONFLICT", "同一幂等键不能用于不同请求")
+            return accepted(existing), 200 if existing.status in ("succeeded", "failed") else 202
+        if script.version != body.expected_script_version or script.edit_revision != body.expected_edit_revision:
+            raise BusinessError("REVISION_CONFLICT", "脚本已变化，请刷新后重试")
+        sentence = session.get(ScriptSentence, sentence_id)
+        if sentence is None or sentence.script_id != script.id:
+            raise BusinessError("RESOURCE_NOT_FOUND", "台词不存在", 404)
+        preview_capacity(session, user_id, settings)
+        role = session.get(ScriptRole, sentence.role_id)
+        voice = body.voice_config if body.voice_config is not None else role.voice_config
+        validate_voice(session, user_id, voice, settings)
+        preview = {
+            "roles": [{"role_id": role.id, "voice_config": deepcopy(voice)}],
+            "sentences": [{"sequence": 1, "role_id": role.id, "text": body.text,
+                           "spoken_text": body.spoken_text, "speed": sentence.speed}],
+        }
+        refs = prepare_clones(session, user_id, preview, settings)
+        task = Task(user_id=user_id, project_id=script.project_id, script_id=script.id, task_type="sentence_preview",
+                    input_snapshot={"script": preview, "clone_references": refs, "audio_config": audio_config(settings),
+                                    "script_simulated": script.llm_snapshot.get("simulated", True)},
+                    request_hash=digest, idempotency_key=key, total_sentences=1)
+        session.add(task)
+        session.flush()
+        return accepted(task), 202
+
+
 def submit_preview(session, user_id, profile_id, body, key, settings):
     signature = json.dumps({"voice_profile_id": profile_id, "text": body.text}, sort_keys=True)
     digest = hashlib.sha256(signature.encode()).hexdigest()
@@ -171,10 +214,7 @@ def submit_preview(session, user_id, profile_id, body, key, settings):
             return accepted(existing), 200 if existing.status in ("succeeded", "failed") else 202
         profile = owned_voice(session, user_id, profile_id)
         view = voice_view(session, profile)
-        active = session.scalar(select(func.count()).select_from(Task).where(Task.user_id == user_id, Task.status.in_(["queued", "running"])))
-        total = session.scalar(select(func.count()).select_from(Task).where(Task.status.in_(["queued", "running"])))
-        if active >= 2 or total >= settings.max_pending_tasks:
-            raise BusinessError("QUEUE_FULL", "已有生成任务，请稍后试听", 429)
+        preview_capacity(session, user_id, settings)
         script = {"roles": [{"role_id": 1, "voice_config": {"tts_provider": "local_http", "tts_model": "qwen3-base", "voice_id": view["voice_id"], "speed": 1.0}}],
                   "sentences": [{"role_id": 1, "sequence": 1, "text": body.text}]}
         refs = prepare_clones(session, user_id, script, settings)

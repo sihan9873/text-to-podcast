@@ -89,7 +89,7 @@ class ServiceTests(unittest.TestCase):
         actual = [(item["index"], item["character"], item["pinyin"]) for item in first["pronunciations"]]
         self.assertEqual(actual, [(5, "行", "hang2"), (6, "行", "hang2"), (7, "长", "zhang3"),
                                   (8, "行", "xing2"), (11, "单", "shan4"), (14, "单", "dan1"),
-                                  (18, "乐", "yue4"), (20, "重", "chong2")])
+                                  (18, "乐", "yue4"), (20, "重", "chong2"), (23, "重", "zhong4")])
         self.assertEqual(second, {"role_key": "host", "text": ambiguous})
 
     def test_spoken_aliases_have_the_target_syllable_and_tone(self):
@@ -112,13 +112,37 @@ class ServiceTests(unittest.TestCase):
 
         self.assertEqual(compact_result["spoken_text"], "人要是刑，干一航刑一航，一航刑航航刑；要是不刑，干一航不刑一航，一航不刑航航不刑。")
         self.assertEqual(separated_result["spoken_text"], "一航刑，航航刑干哪航都刑。")
-        self.assertEqual(repeated_rows["spoken_text"], "地上一航航脚印，一行人走了。")
+        self.assertEqual(repeated_rows["spoken_text"], "地上一航航脚印，一航人走了。")
         self.assertNotIn("spoken_text", uncertain)
         for mark in compact_result["pronunciations"]:
             if mark["character"] == "行":
                 index = mark["index"]
                 self.assertEqual(text[index], "行")
                 self.assertEqual(_character_readings(compact_result["spoken_text"][index]), {mark["pinyin"]})
+
+    def test_annotation_endpoint_resolves_readings_in_different_contexts(self):
+        cases = [
+            ("😀请传话给传记作者，别把这事传出去。", "传", ["chuan2", "zhuan4", "chuan2"],
+             "😀请传话给篆记作者，别把这事传出去。"),
+            ("这片空地可以种菜，村里留下的种也够用。", "种", ["zhong4", "zhong3"], None),
+            ("她背着书包，背上沾了灰。", "背", ["bei1", "bei4"], None),
+            ("她把书还给了他，他还在等车。", "还", ["huan2", "hai2"], "她把书环给了他，他还在等车。"),
+            ("A同学系好鞋带后赶去数学系。", "系", ["ji4", "xi4"], "A同学计好鞋带后赶去数学系。"),
+            ("老乡把门锁上了，事情了结了。", "了", ["le5", "liao3", "le5"], None),
+        ]
+        texts = [text for text, *_ in cases] + ["😀API 42，行。", "😀我和他明天见。"]
+        endpoint = next(route.endpoint for route in create_app().routes if route.path == "/v1/pronunciations/annotate")
+        results = endpoint(AnnotateRequest(texts=texts))["sentences"]
+        for (text, character, expected, spoken_text), result in zip(cases, results[:len(cases)], strict=True):
+            with self.subTest(text=text):
+                marks = result["pronunciations"]
+                self.assertEqual([mark["pinyin"] for mark in marks if mark["character"] == character], expected)
+                self.assertEqual(result.get("spoken_text"), spoken_text)
+                self.assertEqual([mark["index"] for mark in marks], sorted({mark["index"] for mark in marks}))
+                for mark in marks:
+                    self.assertEqual(text[mark["index"]], mark["character"])
+        self.assertEqual(results[-2], {})
+        self.assertNotIn("他", {mark["character"] for mark in results[-1]["pronunciations"]})
 
 
 if __name__ == "__main__":

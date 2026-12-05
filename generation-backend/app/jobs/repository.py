@@ -122,6 +122,89 @@ def submit(session, user_id, project_id, task_type, body, key, settings):
         return accepted(task), 202
 
 
+def retry(session, user_id, task_id, key, settings):
+    """Create a new queued task retrying only the failed script or audio stage."""
+    signature = json.dumps({"action": "retry", "task_id": task_id}, sort_keys=True)
+    request_hash = hashlib.sha256(signature.encode()).hexdigest()
+    with transaction(session):
+        existing = session.scalar(select(Task).where(Task.user_id == user_id, Task.idempotency_key == key))
+        if existing:
+            if existing.request_hash != request_hash:
+                raise BusinessError("IDEMPOTENCY_CONFLICT", "同一幂等键不能用于不同请求")
+            return accepted(existing), 200 if existing.status in ("succeeded", "failed") else 202
+        source_task = session.get(Task, task_id)
+        if source_task is None or source_task.user_id != user_id:
+            raise BusinessError("RESOURCE_NOT_FOUND", "任务不存在", 404)
+        if source_task.task_type not in ("script", "audio") or source_task.project_id is None:
+            raise BusinessError("TASK_NOT_RETRYABLE", "仅支持重试脚本或音频生成任务", 422)
+        if source_task.status != "failed":
+            raise BusinessError("TASK_NOT_FAILED", "仅失败的任务允许重试", 409)
+        project = owned_project(session, source_task.project_id, user_id, lock=True)
+        if project.active_task_id:
+            raise BusinessError("TASK_ALREADY_RUNNING", "项目已有生成任务，请通过项目详情查询")
+        active_count = session.scalar(select(func.count()).select_from(Task).where(Task.status.in_(["queued", "running"])))
+        if active_count >= settings.max_pending_tasks:
+            raise BusinessError("QUEUE_FULL", "任务队列已满，请稍后提交", 429)
+
+        snapshot = deepcopy(source_task.input_snapshot)
+        snapshot["retry_of_task_id"] = source_task.id
+        script = None
+        audio = None
+        if source_task.task_type == "audio":
+            script = session.scalar(
+                select(Script).where(Script.id == source_task.script_id, Script.project_id == project.id).with_for_update()
+            )
+            if script is None:
+                raise BusinessError("RESOURCE_NOT_FOUND", "脚本不存在", 404)
+            expected_rev = snapshot.get("script", {}).get("edit_revision")
+            if script.status != "confirmed" or project.confirmed_script_id != script.id or script.confirmed_revision != script.edit_revision:
+                raise BusinessError("SCRIPT_NOT_CONFIRMED", "关联脚本未处于已确认状态，请重新确认后再生成音频", 409)
+            if expected_rev is not None and script.edit_revision != expected_rev:
+                raise BusinessError("REVISION_CONFLICT", "关联脚本已更新，请基于最新确认版本发起音频生成", 409)
+            from app.services.voices import prepare_clones
+            snapshot["clone_references"] = prepare_clones(session, user_id, snapshot["script"], settings)
+            snapshot["audio_config"] = audio_config(settings)
+            snapshot["simulated"] = snapshot["audio_config"]["simulated"]
+            version = (session.scalar(select(func.max(AudioVersion.version)).where(AudioVersion.project_id == project.id)) or 0) + 1
+            audio = AudioVersion(
+                project_id=project.id, script_id=script.id, version=version,
+                script_edit_revision=script.edit_revision, script_snapshot=deepcopy(snapshot["script"]),
+                config_snapshot={
+                    "roles": deepcopy(snapshot["script"]["roles"]),
+                    "voice_versions": {
+                        voice: {k: v for k, v in ref.items() if k in ("voice_version_id", "reference_sha256", "model_revision")}
+                        for voice, ref in snapshot["clone_references"].items()
+                    },
+                    **deepcopy(snapshot["audio_config"]),
+                },
+            )
+            session.add(audio)
+            session.flush()
+        else:
+            snapshot["llm_config"] = script_config(settings)
+            model_info = snapshot.get("model") or {}
+            if model_info.get("provider_code") and model_info.get("model_code"):
+                snapshot["llm_config"]["provider"] = model_info["provider_code"]
+                snapshot["llm_config"]["model_id"] = model_info["model_code"]
+            snapshot["simulated"] = snapshot["llm_config"]["provider"] == "mock"
+
+        new_task = Task(
+            user_id=user_id, project_id=project.id, task_type=source_task.task_type,
+            audio_action=source_task.audio_action,
+            script_id=script.id if script else None,
+            audio_version_id=audio.id if audio else None,
+            input_snapshot=snapshot, idempotency_key=key, request_hash=request_hash,
+            total_sentences=len(snapshot["script"]["sentences"]) if script else 0,
+        )
+        session.add(new_task)
+        session.flush()
+        changed = session.execute(update(Project).where(Project.id == project.id, Project.active_task_id.is_(None))
+                                  .values(active_task_id=new_task.id, updated_at=utcnow())).rowcount
+        if changed != 1:
+            raise BusinessError("TASK_ALREADY_RUNNING", "项目已有生成任务")
+        return accepted(new_task), 202
+
+
 def claim(database, settings, task_types=None):
     """Atomically claim the oldest queued task, optionally from selected queues."""
     allowed = tuple(task_types) if task_types is not None else None

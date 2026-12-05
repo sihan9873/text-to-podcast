@@ -35,20 +35,23 @@ def script_view(session, script):
 
 
 def accepted(task):
+    retry_of = task.input_snapshot.get("retry_of_task_id") if isinstance(task.input_snapshot, dict) else None
     return {"task_id": task.id, "task_type": task.task_type, "audio_action": task.audio_action,
         "status": task.status, "script_id": task.script_id, "audio_version_id": task.audio_version_id,
-        "candidate_id": None, "status_url": f"/api/v1/tasks/{task.id}"}
+        "retry_of_task_id": retry_of, "candidate_id": None, "status_url": f"/api/v1/tasks/{task.id}"}
 
 
 def task_view(task):
+    retry_of = task.input_snapshot.get("retry_of_task_id") if isinstance(task.input_snapshot, dict) else None
     return {"task_id": task.id, "project_id": task.project_id, "task_type": task.task_type,
         "audio_action": task.audio_action, "script_id": task.script_id, "audio_version_id": task.audio_version_id,
-        "audio_sentence_id": None, "retry_of_task_id": None,
+        "audio_sentence_id": None, "retry_of_task_id": retry_of,
         "status": task.status, "stage": task.stage, "progress": task.progress,
         "total_sentences": task.total_sentences, "completed_sentences": task.completed_sentences,
         "failed_sentences": task.failed_sentences, "result": task.result_json,
         "result_asset_id": task.result_asset_id, "error_code": task.error_code,
-        "error_message": task.error_message, "can_retry": False,
+        "error_message": task.error_message,
+        "can_retry": task.status == "failed" and task.task_type in ("script", "audio"),
         "created_at": iso(task.created_at), "updated_at": iso(task.updated_at),
         "started_at": iso(task.started_at), "finished_at": iso(task.finished_at)}
 

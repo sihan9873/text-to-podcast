@@ -7,7 +7,7 @@ from fastapi import APIRouter, Request, Response
 from app.api.dependencies import IdempotencyDep, SessionDep, UserDep
 from app.core.common import BusinessError, envelope
 from app.db.models import Task
-from app.jobs.repository import submit
+from app.jobs.repository import retry as retry_task, submit
 from app.schemas import AudioGenerate, ConfirmScript, Envelope, ScriptGenerate, ScriptView, TaskAccepted
 from app.services.scripts import confirm_script
 from app.services.views import owned_project, owned_script, script_view, task_view
@@ -55,3 +55,12 @@ def get_task(task_id: PathId, request: Request, session: SessionDep, user: UserD
     if task.project_id is not None:
         owned_project(session, task.project_id, user)
     return envelope(request, task_view(task))
+
+
+@router.post("/tasks/{task_id}/retry", status_code=202, response_model=Envelope[TaskAccepted], tags=["任务模块"], summary="重试失败任务")
+def retry(task_id: PathId, request: Request, response: Response,
+          session: SessionDep, user: UserDep, key: IdempotencyDep):
+    data, response.status_code = retry_task(session, user, task_id, key, request.app.state.settings)
+    response.headers["Location"] = data["status_url"]
+    response.headers["Retry-After"] = "1"
+    return envelope(request, data, "已创建重试任务")

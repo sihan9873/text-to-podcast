@@ -89,3 +89,37 @@ class MultiModelTests(unittest.TestCase):
             (Path(folder) / "model-00002-of-00002.safetensors").write_text("weights")
             self.assertTrue(engine.info()["installed"])
             self.assertEqual(engine.info()["model_id"], LARGE_MODEL_ID)
+
+
+class RecoveryTests(unittest.TestCase):
+    def test_recover_model_output_normalizes_memory_stage_and_aliases(self):
+        from llm_service.app import _recover_model_output
+        mem_roles = [Role(role_key="memory", name="内容分析器")]
+        raw_mem = '好的，输出如下：{"title": "大纲", "summary": "总结", "memory": "第一点；第二点", "sentences": [],}'
+        recovered = _recover_model_output(raw_mem, mem_roles, require_all_roles=True)
+        self.assertIsNotNone(recovered)
+        self.assertEqual(recovered["sentences"][0]["role_key"], "memory")
+        self.assertIn("第一点", recovered["sentences"][0]["text"])
+
+        # Role metadata without spoken text must still return None
+        bad_meta = json.dumps({"title": "标题", "summary": "摘要", "sentences": [
+            {"role_key": "a", "name": "主持人", "description": "简介"}]})
+        self.assertIsNone(_recover_model_output(bad_meta, [Role(role_key="a", name="主持人")], True))
+
+    def test_recover_model_output_handles_concatenated_json_and_draft_summary(self):
+        from llm_service.app import _recover_model_output
+        two_roles = [Role(role_key="host", name="主持人"), Role(role_key="guest", name="嘉宾")]
+        ndjson = '{"role_key":"host","text":"欢迎收听本期节目。"}\n{"role_key":"guest","text":"今天聊聊夜读试点。"}'
+        recovered_nd = _recover_model_output(ndjson, two_roles, require_all_roles=True)
+        self.assertIsNotNone(recovered_nd)
+        self.assertEqual(len(recovered_nd["sentences"]), 2)
+
+        trailing = '{"title":"第一段","summary":"摘要","sentences":[]}\n{"title":"第二段","summary":"概述","sentences":[{"role_key":"host","text":"夜读试点每周三开放。"}]}'
+        recovered_tr = _recover_model_output(trailing, two_roles, require_all_roles=False)
+        self.assertIsNotNone(recovered_tr)
+        self.assertEqual(recovered_tr["sentences"][0]["text"], "夜读试点每周三开放。")
+
+        draft_summary_only = '{"title":"第二节","summary":"本节介绍预算3600元。报名完全免费。","sentences":[]}'
+        recovered_sum = _recover_model_output(draft_summary_only, two_roles, require_all_roles=False)
+        self.assertIsNotNone(recovered_sum)
+        self.assertGreaterEqual(len(recovered_sum["sentences"]), 2)

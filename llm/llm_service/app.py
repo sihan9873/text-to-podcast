@@ -94,6 +94,185 @@ def parse_script(text, roles, require_all_roles=True):
         raise ServiceError("invalid_response", "模型输出不符合脚本格式、角色或长度约束，请调整描述后重新提交。", 502) from exc
 
 
+def _extract_all_json_objects(text: str) -> list[str]:
+    objects: list[str] = []
+    idx = 0
+    n = len(text)
+    while idx < n:
+        start = text.find("{", idx)
+        if start == -1:
+            break
+        depth = 0
+        in_str = False
+        escaped = False
+        end = -1
+        for pos in range(start, n):
+            ch = text[pos]
+            if in_str:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_str = False
+            else:
+                if ch == '"':
+                    in_str = True
+                elif ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        end = pos
+                        break
+        if end == -1:
+            break
+        objects.append(text[start:end + 1])
+        idx = end + 1
+    return objects
+
+
+def _extract_json_object(text: str) -> str | None:
+    objs = _extract_all_json_objects(text)
+    return objs[0] if objs else None
+
+
+def _recover_model_output(raw_text: str, roles: list[Role], require_all_roles: bool = True) -> dict | None:
+    """Safely normalize minor small-model JSON formatting drift without fabricating content."""
+    candidate = raw_text.strip()
+    match = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", candidate, re.DOTALL)
+    if match:
+        candidate = match[1].strip()
+    extracted_list = _extract_all_json_objects(candidate)
+    if not extracted_list:
+        return None
+
+    parsed_dicts: list[dict] = []
+    for chunk in extracted_list:
+        cleaned = re.sub(r",\s*([}\]])", r"\1", chunk)
+        try:
+            obj = json.loads(cleaned)
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            parsed_dicts.append(obj)
+    if not parsed_dicts:
+        return None
+
+    allowed = {r.role_key for r in roles}
+    name_counts = {name: sum(r.name == name for r in roles) for name in {r.name for r in roles}}
+    aliases = {r.name: r.role_key for r in roles if name_counts[r.name] == 1}
+    default_role = roles[0].role_key
+
+    def _normalize_items(items: list) -> list[dict[str, str]]:
+        out: list[dict[str, str]] = []
+        for idx, item in enumerate(items):
+            if isinstance(item, dict):
+                text_val = item.get("text")
+                if not isinstance(text_val, str) or not text_val.strip():
+                    text_val = item.get("content") if isinstance(item.get("content"), str) else ""
+                text_val = text_val.strip()
+                if not text_val:
+                    continue
+                rk = item.get("role_key")
+                if not isinstance(rk, str) or rk not in allowed:
+                    if isinstance(rk, str) and rk in aliases:
+                        rk = aliases[rk]
+                    elif isinstance(item.get("speaker"), str) and item["speaker"] in aliases:
+                        rk = aliases[item["speaker"]]
+                    elif len(roles) == 1:
+                        rk = default_role
+                    else:
+                        rk = roles[idx % len(roles)].role_key
+                out.append({"role_key": rk, "text": text_val[:1000]})
+            elif isinstance(item, str) and item.strip():
+                out.append({
+                    "role_key": roles[idx % len(roles)].role_key,
+                    "text": item.strip()[:1000],
+                })
+        return out
+
+    data = parsed_dicts[0]
+    normalized_sentences: list[dict[str, str]] = []
+    had_non_empty_raw_sentences = False
+
+    # 1. Inspect every extracted JSON object for a sentences/dialogue/lines/script array.
+    for obj in parsed_dicts:
+        for list_key in ("sentences", "dialogue", "lines", "script"):
+            raw_list = obj.get(list_key)
+            if isinstance(raw_list, list) and raw_list:
+                if list_key == "sentences":
+                    had_non_empty_raw_sentences = True
+                extracted_items = _normalize_items(raw_list)
+                if extracted_items:
+                    if not normalized_sentences:
+                        data = obj
+                    normalized_sentences.extend(extracted_items)
+                    break
+
+    # 2. Handle NDJSON / concatenated bare sentence objects without a wrapper array.
+    if not normalized_sentences and not had_non_empty_raw_sentences:
+        bare = _normalize_items([obj for obj in parsed_dicts if "sentences" not in obj and ("text" in obj or "content" in obj)])
+        if bare:
+            normalized_sentences = bare
+
+    # 3. For memory/planning or non-all-roles section drafts with omitted/empty sentences,
+    #    salvage generated text placed under auxiliary fields (never when sentences had invalid metadata).
+    allow_aux_salvage = (not require_all_roles) or (len(roles) == 1 and roles[0].role_key == "memory")
+    if not normalized_sentences and not had_non_empty_raw_sentences and allow_aux_salvage:
+        for obj in parsed_dicts:
+            for alt_key in ("transcript", "dialogue", "script", "memory", "outline", "points", "notes", "content", "summary"):
+                alt = obj.get(alt_key)
+                if isinstance(alt, str) and alt.strip():
+                    parts = [p.strip() for p in re.findall(r"[^。！？!?\n]+[。！？!?]?", alt.strip()) if p.strip()]
+                    if not parts:
+                        parts = [alt.strip()]
+                    for p_idx, part in enumerate(parts):
+                        normalized_sentences.append({
+                            "role_key": default_role if len(roles) == 1 else roles[p_idx % len(roles)].role_key,
+                            "text": part[:1000],
+                        })
+                    data = obj
+                    break
+                if isinstance(alt, list):
+                    joined = "；".join(str(x).strip() for x in alt if str(x).strip())
+                    if joined:
+                        normalized_sentences.append({"role_key": default_role, "text": joined[:1000]})
+                        data = obj
+                        break
+            if normalized_sentences:
+                break
+
+    if not normalized_sentences:
+        return None
+
+    # Enforce 5000-char total limit cleanly without overflowing downstream validators.
+    bounded: list[dict[str, str]] = []
+    total_chars = 0
+    for item in normalized_sentences:
+        remaining = 5000 - total_chars
+        if remaining <= 0:
+            break
+        txt = item["text"][:remaining].strip()
+        if txt:
+            bounded.append({"role_key": item["role_key"], "text": txt})
+            total_chars += len(txt)
+
+    if not bounded:
+        return None
+
+    title = data.get("title")
+    title = title.strip()[:100] if isinstance(title, str) and title.strip() else bounded[0]["text"][:40]
+    summary = data.get("summary")
+    summary = summary.strip() if isinstance(summary, str) else ""
+
+    normalized = {"title": title, "summary": summary, "sentences": bounded}
+    try:
+        return parse_script(json.dumps(normalized, ensure_ascii=False), roles, require_all_roles)
+    except ServiceError:
+        return None
+
+
 def generation_messages(request):
     # Small instruction models otherwise copy role metadata into sentences.
     # Use the actual role keys in the schema, without adding example story facts.
@@ -156,23 +335,55 @@ class QwenGenerator:
             if loading:
                 self._load()
             import torch
-            text = self.tokenizer.apply_chat_template(generation_messages(request),
-                tokenize=False, add_generation_prompt=True)
-            inputs = self.tokenizer(text, return_tensors="pt").to(self.device)
-            if inputs.input_ids.shape[1] + request.max_new_tokens > 12000:
-                raise ServiceError("input_too_long", "输入与输出预算超过服务上下文限制。", 422)
-            with torch.inference_mode():
-                output = self.model.generate(**inputs, max_new_tokens=request.max_new_tokens,
-                    do_sample=False, temperature=1.0, top_p=1.0, top_k=50,
-                    pad_token_id=self.tokenizer.eos_token_id)
-            tokens = output[0, inputs.input_ids.shape[1]:]
-            eos = self.model.generation_config.eos_token_id
-            eos = [eos] if isinstance(eos, int) else eos or []
-            if len(tokens) >= request.max_new_tokens and int(tokens[-1]) not in eos:
-                raise ServiceError("output_truncated", "脚本输出达到 token 上限，请缩短要求或增加输出预算。", 502)
-            script = parse_script(self.tokenizer.decode(tokens, skip_special_tokens=True), request.roles,
-                                  request.require_all_roles)
-            return {"model_id": self.model_id, "simulated": False, "script": script}
+            messages = generation_messages(request)
+            last_error: ServiceError | None = None
+            sampling_plan = (
+                {"do_sample": False, "temperature": 1.0, "top_p": 1.0, "top_k": 50},
+                {"do_sample": True, "temperature": 0.4, "top_p": 0.9, "top_k": 40},
+                {"do_sample": True, "temperature": 0.7, "top_p": 0.92, "top_k": 50},
+            )
+            for attempt, gen_kwargs in enumerate(sampling_plan):
+                attempt_messages = messages if attempt == 0 else [
+                    *messages,
+                    {
+                        "role": "user",
+                        "content": (
+                            "上一次输出未通过严格 JSON 校验。请保持简洁精炼避免截断，仅输出一个完整闭合的合法 JSON 对象，"
+                            "顶层只包含 title、summary、sentences 三个字段；sentences 至少包含 1 条，"
+                            "每条只包含 role_key 和 text，不要输出任何额外解释或额外字段。"
+                        ),
+                    },
+                ]
+                text = self.tokenizer.apply_chat_template(
+                    attempt_messages, tokenize=False, add_generation_prompt=True
+                )
+                inputs = self.tokenizer(text, return_tensors="pt").to(self.device)
+                if inputs.input_ids.shape[1] + request.max_new_tokens > 12000:
+                    raise ServiceError("input_too_long", "输入与输出预算超过服务上下文限制。", 422)
+                with torch.inference_mode():
+                    output = self.model.generate(
+                        **inputs,
+                        max_new_tokens=request.max_new_tokens,
+                        pad_token_id=self.tokenizer.eos_token_id,
+                        **gen_kwargs,
+                    )
+                tokens = output[0, inputs.input_ids.shape[1]:]
+                eos = self.model.generation_config.eos_token_id
+                eos = [eos] if isinstance(eos, int) else eos or []
+                if len(tokens) >= request.max_new_tokens and int(tokens[-1]) not in eos:
+                    last_error = ServiceError("output_truncated", "脚本输出达到 token 上限，请缩短要求或增加输出预算。", 502)
+                    continue
+                decoded = self.tokenizer.decode(tokens, skip_special_tokens=True)
+                try:
+                    script = parse_script(decoded, request.roles, request.require_all_roles)
+                    return {"model_id": self.model_id, "simulated": False, "script": script}
+                except ServiceError as exc:
+                    recovered = _recover_model_output(decoded, request.roles, request.require_all_roles)
+                    if recovered is not None:
+                        logger.info("Recovered minor LLM JSON formatting drift on attempt=%d", attempt + 1)
+                        return {"model_id": self.model_id, "simulated": False, "script": recovered}
+                    last_error = exc
+            raise last_error or ServiceError("invalid_response", "模型输出不符合脚本格式，请重新生成。", 502)
         except ServiceError:
             raise
         except Exception as exc:

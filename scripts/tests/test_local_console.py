@@ -35,7 +35,7 @@ class ConsoleTests(unittest.TestCase):
         first, config = tasks.prepare("mock")
         second, _ = tasks.prepare("http-mock")
         self.assertNotEqual(first, second)
-        self.assertIn(str(first), config["env"]["DATABASE_URL"])
+        self.assertIn(first.as_posix(), config["env"]["DATABASE_URL"])
         self.assertEqual(config["env"]["TEXTCAST_AUTH_URL"], "http://127.0.0.1:8000")
         self.assertEqual(config["env"]["VITE_ENABLE_MOCK"], "false")
         self.assertEqual(config["env"]["AUDIO_PROVIDER"], "mock")

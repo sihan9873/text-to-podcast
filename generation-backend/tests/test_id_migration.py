@@ -1,5 +1,6 @@
 """Upgrade an actual UUID database, including snapshots, jobs and assets."""
 from copy import deepcopy
+from datetime import timedelta
 import hashlib
 import json
 from uuid import uuid4
@@ -32,12 +33,17 @@ def legacy_database(settings):
            'llm_models': '00000000-0000-4000-8000-000000000002',
            'role_profiles': '00000000-0000-4000-8000-000000000003'}
 
+    base_ts = utcnow()
+    seq = 0
     with db.engine.begin() as connection:
         def add(table, label=None, **values):
+            nonlocal seq
+            seq += 1
+            ts = base_ts + timedelta(seconds=seq)
             key = label or table
             old_id = ids.setdefault(key, str(uuid4()))
             connection.execute(metadata.tables[table].insert().values(
-                id=old_id, created_at=utcnow(), updated_at=utcnow(), **values))
+                id=old_id, created_at=ts, updated_at=ts, **values))
             return old_id
 
         user = add('users', username='development_user', status='active')
@@ -91,7 +97,7 @@ def legacy_database(settings):
 
 def test_upgrade_preserves_relations_snapshots_idempotency_and_download(tmp_path):
     settings = Settings(database_url=f'sqlite:///{(tmp_path / "legacy.sqlite3").as_posix()}',
-                        storage_dir=tmp_path / 'assets')
+                        storage_dir=tmp_path / 'assets', allow_development_user=True)
     old = legacy_database(settings)
     initialize(settings)
     backups = list((tmp_path / 'backups').glob('*.sqlite3'))
@@ -131,7 +137,7 @@ def test_upgrade_preserves_relations_snapshots_idempotency_and_download(tmp_path
 
 def test_sqlite_migration_failure_rolls_back_schema_and_data(tmp_path, monkeypatch):
     settings = Settings(database_url=f'sqlite:///{(tmp_path / "rollback.sqlite3").as_posix()}',
-                        storage_dir=tmp_path / 'assets')
+                        storage_dir=tmp_path / 'assets', allow_development_user=True)
     legacy_database(settings)
     from alembic.operations import Operations
     original = Operations.create_table

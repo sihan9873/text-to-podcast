@@ -24,7 +24,8 @@ def main():
     source = args.source_file.read_text(encoding="utf-8") if args.source_file else "Transformer 使用多头注意力处理序列，可以并行训练，在自然语言处理和计算机视觉领域都有应用。请据此介绍其基本原理。"
     output = args.run / "results" / ("real-script-" + uuid4().hex[:8])
     output.mkdir(parents=True)
-    env = {**os.environ, **config["env"], "TEXTCAST_AUTH_URL": "", "LLM_PROVIDER": "local_http",
+    env = {**os.environ, **config["env"], "TEXTCAST_AUTH_URL": "", "TEXTCAST_ALLOW_DEVELOPMENT_USER": "true",
+           "LLM_PROVIDER": "local_http",
            "AUDIO_PROVIDER": "mock", "DATABASE_URL": "sqlite:///" + (output / "isolated.sqlite3").resolve().as_posix(),
            "STORAGE_DIR": str(output / "assets"), "PYTHONUNBUFFERED": "1"}
     executable = python_for("generation-backend")

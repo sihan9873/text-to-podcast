@@ -103,15 +103,30 @@ export async function fetchAudioBlob(assetId: string): Promise<Blob> {
   return res.blob();
 }
 
-/** A-10 下载（触发浏览器下载） */
+function parseDownloadFilename(header: string | null): string | null {
+  if (!header) return null;
+  const starMatch = header.match(/filename\*\s*=\s*UTF-8''([^;]+)/i);
+  if (starMatch?.[1]) {
+    try {
+      return decodeURIComponent(starMatch[1].trim());
+    } catch {
+      /* fallback below */
+    }
+  }
+  const plainMatch = header.match(/filename\s*=\s*"([^"]+)"/i);
+  return plainMatch?.[1]?.trim() || null;
+}
+
+/** A-10 下载（触发浏览器下载，优先采用后端 Content-Disposition 文件名） */
 export async function downloadAudio(assetId: string, filename = '播客音频.mp3'): Promise<void> {
   const res = await audioApi.download(assetId);
   if (!res.ok) throw new Error(`下载失败: ${res.status}`);
+  const resolvedName = parseDownloadFilename(res.headers.get('content-disposition')) || filename;
   const blob = await res.blob();
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = filename;
+  a.download = resolvedName;
   document.body.appendChild(a);
   a.click();
   a.remove();

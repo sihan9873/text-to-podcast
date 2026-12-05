@@ -27,6 +27,8 @@ async def client(tmp_path: Path) -> AsyncIterator[AsyncClient]:
         bootstrap_admin_username="admin",
         bootstrap_admin_password=ADMIN_PASSWORD,
         bootstrap_admin_display_name="测试管理员",
+        csrf_enabled=False,
+        login_rate_limit_enabled=False,
     )
     app = create_app(settings)
     async with app.router.lifespan_context(app):

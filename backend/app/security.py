@@ -75,3 +75,21 @@ def create_session_token() -> tuple[str, str]:
 
 def hash_session_token(raw_token: str) -> str:
     return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+
+
+def csrf_token_for_session(raw_token: str, secret: str = "textcast-csrf-v1") -> str:
+    """Derive a session-bound CSRF token from the HttpOnly session cookie."""
+    return hmac.new(
+        secret.encode("utf-8"),
+        raw_token.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def verify_csrf_token(
+    raw_token: str, provided: str | None, secret: str = "textcast-csrf-v1"
+) -> bool:
+    if not raw_token or not provided:
+        return False
+    expected = csrf_token_for_session(raw_token, secret)
+    return hmac.compare_digest(expected, provided)

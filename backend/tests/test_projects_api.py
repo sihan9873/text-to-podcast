@@ -12,7 +12,7 @@ def anyio_backend():
 @pytest.mark.anyio
 async def test_project_persistence_isolation_and_errors(tmp_path: Path):
     path = tmp_path / 'projects.db'
-    app = create_app(Settings(database_path=path))
+    app = create_app(Settings(database_path=path, csrf_enabled=False, login_rate_limit_enabled=False))
     async with app.router.lifespan_context(app):
         db = Database(path)
         for name in ('alice', 'bob'):
@@ -56,7 +56,7 @@ async def test_project_persistence_isolation_and_errors(tmp_path: Path):
             assert denied.json()['code'] == 'PROJECT_NOT_FOUND'
             await client.post('/api/auth/login', json={'username':'alice','password':'UserPass123!'})
             assert (await client.get('/api/v1/projects/' + project_id)).status_code == 200
-    restarted = create_app(Settings(database_path=path))
+    restarted = create_app(Settings(database_path=path, csrf_enabled=False, login_rate_limit_enabled=False))
     async with restarted.router.lifespan_context(restarted):
         async with AsyncClient(transport=ASGITransport(app=restarted), base_url='http://test') as client:
             await client.post('/api/auth/login', json={'username':'alice','password':'UserPass123!'})

@@ -38,10 +38,12 @@ class RegisterRequest(StrictModel):
 class LoginResponse(StrictModel):
     user: UserOut
     expiresAt: str
+    csrfToken: str = ""
 
 
 class MeResponse(StrictModel):
     user: UserOut
+    csrfToken: str = ""
 
 
 class UpdateMyProfileRequest(StrictModel):

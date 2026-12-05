@@ -64,8 +64,9 @@ function accountData(path: string, value: Record<string, unknown>): unknown {
   const user = value.user as Record<string, unknown> | undefined;
   const normalized = user ? { user_id: String(user.id), username: user.username, display_name: user.displayName,
     role: user.role, status: user.status, created_at: user.createdAt } : null;
-  if (path === '/auth/register') return normalized;
-  return { user: normalized, expires_at: value.expiresAt ?? null, csrf_token: '' };
+  const csrf = String(value.csrfToken ?? value.csrf_token ?? '');
+  if (path === '/auth/register') return normalized ? { ...normalized, csrf_token: csrf } : null;
+  return { user: normalized, expires_at: value.expiresAt ?? null, csrf_token: csrf };
 }
 
 function buildUrl(path: string, query?: RequestOptions['query']): string {

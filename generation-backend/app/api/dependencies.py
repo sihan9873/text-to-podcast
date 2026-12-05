@@ -1,6 +1,6 @@
 from typing import Annotated
+import hmac
 import json
-import os
 from urllib.error import HTTPError, URLError
 from urllib.request import Request as UpstreamRequest, urlopen
 
@@ -19,9 +19,16 @@ def get_session(request: Request):
 
 
 def current_user(request: Request):
-    auth_url = os.environ.get("TEXTCAST_AUTH_URL")
+    settings = request.app.state.settings
+    auth_url = settings.auth_url
     if not auth_url:
-        return request.app.state.settings.development_user_id
+        if settings.allow_development_user:
+            return settings.development_user_id
+        raise BusinessError(
+            "AUTH_NOT_CONFIGURED",
+            "认证服务未配置，请设置 TEXTCAST_AUTH_URL",
+            503,
+        )
 
     cookie = request.headers.get("cookie")
     if not cookie:
@@ -29,13 +36,20 @@ def current_user(request: Request):
     try:
         upstream = UpstreamRequest(auth_url.rstrip("/") + "/api/auth/me", headers={"Cookie": cookie})
         with urlopen(upstream, timeout=5) as response:
-            identity = json.load(response)["user"]["id"]
+            auth_payload = json.load(response)
+            identity = auth_payload["user"]["id"]
     except HTTPError as exc:
         if exc.code in (401, 403):
             raise BusinessError("AUTH_REQUIRED", "登录已失效", 401) from exc
         raise BusinessError("AUTH_UNAVAILABLE", "登录服务暂不可用", 503) from exc
     except (URLError, TimeoutError, ValueError, KeyError) as exc:
         raise BusinessError("AUTH_UNAVAILABLE", "登录服务暂不可用", 503) from exc
+
+    if settings.csrf_enabled and request.method not in ("GET", "HEAD", "OPTIONS"):
+        expected_csrf = auth_payload.get("csrfToken") or ""
+        provided_csrf = request.headers.get("x-csrf-token") or ""
+        if not expected_csrf or not provided_csrf or not hmac.compare_digest(str(expected_csrf), provided_csrf):
+            raise BusinessError("CSRF_FAILED", "CSRF 校验失败", 403)
 
     account_key = f"auth:{identity}"
     with request.app.state.database.sessions() as session:

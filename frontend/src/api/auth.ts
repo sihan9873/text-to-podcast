@@ -8,9 +8,12 @@ import type {
 } from './types';
 
 export const authApi = {
-  /** U-01 注册 */
-  register: (body: RegisterRequest) =>
-    http.post<RegisterResponse>('/auth/register', body),
+  /** U-01 注册（成功后缓存 csrf_token） */
+  async register(body: RegisterRequest): Promise<RegisterResponse> {
+    const data = await http.post<RegisterResponse>('/auth/register', body);
+    setCsrfToken(data.csrf_token ?? null);
+    return data;
+  },
 
   /** U-02 登录（成功后缓存 csrf_token） */
   async login(body: LoginRequest): Promise<SessionResponse> {

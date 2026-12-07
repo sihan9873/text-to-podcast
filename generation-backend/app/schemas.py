@@ -103,6 +103,7 @@ class TaskAccepted(BaseModel):
     status: Literal["queued", "running", "succeeded", "failed"]
     script_id: Id | None
     audio_version_id: Id | None
+    retry_of_task_id: Id | None = None
     candidate_id: None = None
     status_url: str
 

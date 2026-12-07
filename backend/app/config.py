@@ -55,3 +55,18 @@ class Settings:
             "TEXTCAST_BOOTSTRAP_ADMIN_DISPLAY_NAME", "系统管理员"
         )
     )
+    csrf_enabled: bool = field(
+        default_factory=lambda: _env_bool("TEXTCAST_CSRF_ENABLED", True)
+    )
+    csrf_secret: str = field(
+        default_factory=lambda: os.getenv("TEXTCAST_CSRF_SECRET", "textcast-csrf-v1")
+    )
+    login_rate_limit_enabled: bool = field(
+        default_factory=lambda: _env_bool("TEXTCAST_LOGIN_RATE_LIMIT_ENABLED", True)
+    )
+    login_rate_limit_max_attempts: int = field(
+        default_factory=lambda: int(os.getenv("TEXTCAST_LOGIN_RATE_LIMIT_MAX_ATTEMPTS", "5"))
+    )
+    login_rate_limit_window_seconds: int = field(
+        default_factory=lambda: int(os.getenv("TEXTCAST_LOGIN_RATE_LIMIT_WINDOW_SECONDS", "60"))
+    )

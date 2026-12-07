@@ -82,3 +82,27 @@ def test_long_document_uses_global_memory_rolling_context_and_final_refinement()
 def test_factory_keeps_short_text_on_single_request_path():
     assert isinstance(script_generator_for_snapshot(snapshot("短文")), LocalLLMScriptGenerator)
     assert isinstance(script_generator_for_snapshot(snapshot("长" * 5001)), CoherentLongDocumentScriptGenerator)
+
+
+def test_long_document_retries_once_on_transient_invalid_response_and_avoids_contradictory_prompt():
+    from app.core.common import BusinessError
+
+    class FlakyOnceClient(FakeClient):
+        def __init__(self):
+            super().__init__()
+            self.failed_once = False
+
+        def generate(self, source_text, system_prompt, roles, **options):
+            if not self.failed_once and "阶段：建立全局大纲" in system_prompt:
+                self.failed_once = True
+                raise BusinessError("LLM_INVALID_RESPONSE", "模拟首次格式错误")
+            return super().generate(source_text, system_prompt, roles, **options)
+
+    client = FlakyOnceClient()
+    generator = CoherentLongDocumentScriptGenerator(CONFIG, client=client)
+    result = generator.generate(snapshot("甲" * 3000 + "乙" * 3001))
+    assert result.title == "完整节目"
+    plan_prompts = [c["prompt"] for c in client.calls if "阶段：建立全局大纲" in c["prompt"]]
+    assert len(plan_prompts) == 1
+    assert "不要开始写正式台词" not in plan_prompts[0]
+    assert "sentences" in plan_prompts[0]

@@ -156,9 +156,12 @@ def flow(folder, config, long=False):
     if config["mode"] == "clone":
         raise RuntimeError("克隆模式请在业务页面上传真实录音并绑定角色后生成；不能用合成测试录音验收声音克隆")
     opener = build_opener(ProxyHandler({}), HTTPCookieProcessor(http.cookiejar.CookieJar()))
+    csrf_token = None
 
     def call(method, path, body=None, key=None, account=False, extra=None):
         headers = {"Content-Type": "application/json", **(extra or {})}
+        if csrf_token and method.upper() not in ("GET", "HEAD", "OPTIONS"):
+            headers.setdefault("X-CSRF-Token", csrf_token)
         if key:
             headers["Idempotency-Key"] = key
         req = Request("http://127.0.0.1:" + ("8000" if account else "8001") + path,
@@ -183,7 +186,9 @@ def flow(folder, config, long=False):
             time.sleep(0.5)
         raise TimeoutError("任务超时，请查看 Worker 日志")
 
-    call("POST", "/api/auth/login", {"username": "admin", "password": "TextCast123!"}, account=True)
+    _, login_data = call("POST", "/api/auth/login", {"username": "admin", "password": "TextCast123!"}, account=True)
+    if isinstance(login_data, dict):
+        csrf_token = login_data.get("csrfToken")
     _, response = call("POST", "/api/v1/projects", {"title": "控制台长文验收" if long else "控制台闭环验收"})
     pid = response["data"]["project_id"]
     source = "海岚图书馆夜读试点为期六周，每周三20点至22点开放，每场24个名额。负责人林青，预算3600元，不收报名费。"

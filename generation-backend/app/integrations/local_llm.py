@@ -160,10 +160,36 @@ class CoherentLongDocumentScriptGenerator:
     def _memory_role():
         return [{"role_key": "memory", "name": "内容分析器", "description": "只提取事实和结构"}]
 
+    def _generate_resilient(self, source: str, prompt: str, roles: list[dict], *,
+                            max_new_tokens: int | None = None, require_all_roles: bool = True) -> GeneratedScript:
+        try:
+            return self.client.generate(source, prompt, roles,
+                                        max_new_tokens=max_new_tokens,
+                                        require_all_roles=require_all_roles)
+        except BusinessError as exc:
+            if exc.code not in ("LLM_INVALID_RESPONSE", "LLM_OUTPUT_TRUNCATED"):
+                raise
+            retry_prompt = (
+                f"{prompt}\n严格要求：只输出合法 JSON 对象，"
+                "顶层只允许 title、summary、sentences，sentences 至少 1 条且每条只含 role_key 和 text。"
+            )
+            return self.client.generate(source, retry_prompt, roles,
+                                        max_new_tokens=max_new_tokens,
+                                        require_all_roles=require_all_roles)
+
     def _memory(self, source: str, prompt: str) -> GeneratedScript:
-        return self.client.generate(source, f"{prompt}\n{SCRIPT_CONTRACT}", self._memory_role(),
-                                    max_new_tokens=min(640, self.config["max_new_tokens"]),
-                                    require_all_roles=True)
+        schema_note = (
+            '输出格式要求：把每条结构化要点写入 sentences 数组，'
+            '每项格式为 {"role_key":"memory","text":"要点内容"}，至少 1 条，'
+            '不要输出空 sentences，也不要新增 memory 或 outline 等顶层字段。'
+        )
+        return self._generate_resilient(
+            source,
+            f"{prompt}\n{schema_note}\n{SCRIPT_CONTRACT}",
+            self._memory_role(),
+            max_new_tokens=min(640, self.config["max_new_tokens"]),
+            require_all_roles=True,
+        )
 
     @staticmethod
     def _memory_text(result: GeneratedScript, limit=700) -> str:
@@ -200,14 +226,16 @@ class CoherentLongDocumentScriptGenerator:
             reduced = []
             for batch in _batches(memories, MEMORY_BATCH_CHARACTERS):
                 result = self._memory("\n\n".join(batch),
-                    "阶段：压缩共享记忆。合并重复事实，保留人名、概念、观点关系和章节顺序；不要创作播客台词。")
+                    "阶段：压缩共享记忆。合并重复事实，保留人名、概念、观点关系和章节顺序，将精简要点写入 sentences。")
                 reduced.append(self._memory_text(result))
             if len(reduced) >= len(memories):
-                raise BusinessError("LLM_MEMORY_REDUCTION_FAILED", "长文本共享记忆无法压缩到模型上下文内")
+                per_item = max(120, (MEMORY_BATCH_CHARACTERS - 2 * len(reduced)) // len(reduced))
+                memories = [_clip(item, per_item) for item in reduced]
+                break
             memories = reduced
         return self._memory("\n\n".join(memories),
             f"阶段：建立全局大纲。基于各节摘要给出全文标题、整体概要、核心观点、统一术语和有序节目大纲。"
-            f"主持风格为“{style}”，最终台词目标约 {target} 字；不要开始写正式台词。")
+            f"主持风格为“{style}”，最终台词目标约 {target} 字；请把分节大纲条目写入 sentences。")
 
     def _draft_sections(self, chunks: list[str], analyses: list[str], plan: GeneratedScript,
                         roles: list[dict], style: str, target: int) -> list[GeneratedScript]:
@@ -226,7 +254,7 @@ class CoherentLongDocumentScriptGenerator:
 下一节提示：{_clip(next_hint, 350)}
 根据当前素材写可直接朗读的本节台词。避免复述前文；开头自然承接，结尾为下一节留出过渡。
 允许只使用本节需要的角色，但不能创造新角色。{SCRIPT_CONTRACT}"""
-            result = self.client.generate(chunk, prompt, roles,
+            result = self._generate_resilient(chunk, prompt, roles,
                 max_new_tokens=max(256, min(self.config["max_new_tokens"], budget * 2)),
                 require_all_roles=False)
             drafts.append(result)
@@ -251,14 +279,51 @@ class CoherentLongDocumentScriptGenerator:
 全局共享记忆：{_clip(global_memory, 1_500)}
 主持风格：{style}。删除重复，保留事实和因果，补充自然过渡，统一称呼；只能使用给定角色。
 {SCRIPT_CONTRACT}"""
-                result = self.client.generate(batch_text, prompt, roles,
+                result = self._generate_resilient(batch_text, prompt, roles,
                     max_new_tokens=min(self.config["max_new_tokens"], max(384, batch_target * 2)),
                     require_all_roles=False)
                 reduced.append(_script_text(result))
             if len("\n\n".join(reduced)) >= len("\n\n".join(values)):
-                raise BusinessError("LLM_DRAFT_REDUCTION_FAILED", "模型没有按要求压缩分节脚本")
+                per_item = max(200, (FINAL_DRAFT_CHARACTERS - 2 * len(reduced)) // len(reduced))
+                values = [_clip(item, per_item) for item in reduced]
+                break
             values = reduced
         return "\n\n".join(values)
+
+    @staticmethod
+    def _assemble_drafts(drafts: list[GeneratedScript], plan: GeneratedScript, roles: list[dict]) -> GeneratedScript:
+        """Deterministically assemble already-generated section drafts if final polish fails."""
+        role_keys = [r["role_key"] for r in roles]
+        allowed = set(role_keys)
+        collected: list[dict[str, str]] = []
+        seen_texts: set[str] = set()
+        total_chars = 0
+        for draft in drafts:
+            for sentence in draft.sentences:
+                text = sentence.text.strip()
+                if not text or text in seen_texts:
+                    continue
+                remaining = 5_000 - total_chars
+                if remaining <= 0:
+                    break
+                clipped = text[:min(1_000, remaining)].strip()
+                if not clipped:
+                    continue
+                rk = sentence.role_key if sentence.role_key in allowed else role_keys[len(collected) % len(role_keys)]
+                collected.append({"role_key": rk, "text": clipped})
+                seen_texts.add(text)
+                total_chars += len(clipped)
+        if not collected:
+            raise BusinessError("LLM_INVALID_RESPONSE", "分节草稿为空，无法组装完整脚本")
+        present = {item["role_key"] for item in collected}
+        missing = [rk for rk in role_keys if rk not in present]
+        for idx, rk in enumerate(missing):
+            target_idx = len(collected) - 1 - idx
+            if target_idx >= 0 and len(collected) > len(missing):
+                collected[target_idx]["role_key"] = rk
+        title = (plan.title or drafts[0].title or collected[0]["text"][:40]).strip()[:100]
+        summary = (plan.summary or drafts[0].summary or "").strip()
+        return GeneratedScript(title=title, summary=summary, sentences=collected)
 
     def generate(self, snapshot: dict) -> GeneratedScript:
         chunks = self._source_chunks(snapshot)
@@ -272,7 +337,7 @@ class CoherentLongDocumentScriptGenerator:
         for index, chunk in enumerate(chunks):
             result = self._memory(chunk,
                 f"阶段：分段分析。当前是第 {index + 1}/{len(chunks)} 节。提取本节摘要、关键事实、人名、概念、观点、"
-                "与前后章节可能存在的引用关系；保持原意，不写播客台词。")
+                "与前后章节可能存在的引用关系；保持原意，将分析要点逐条写入 sentences。")
             analyses.append(self._memory_text(result))
             self.on_progress("analyzing_source", 10 + round(20 * (index + 1) / len(chunks)))
 
@@ -290,8 +355,13 @@ class CoherentLongDocumentScriptGenerator:
 必须消除重复，补齐段落过渡，统一人名、概念、立场和角色语气，保持整体重点均衡。
 每个给定角色至少发言一次。不要提及分段、摘要、共享记忆或处理过程。
 {SCRIPT_CONTRACT}"""
-        result = self.client.generate(draft_text, final_prompt, roles,
-                                      max_new_tokens=self.config["max_new_tokens"], require_all_roles=True)
+        try:
+            result = self._generate_resilient(draft_text, final_prompt, roles,
+                                              max_new_tokens=self.config["max_new_tokens"], require_all_roles=True)
+        except BusinessError as exc:
+            if exc.code not in ("LLM_INVALID_RESPONSE", "LLM_OUTPUT_TRUNCATED"):
+                raise
+            result = self._assemble_drafts(drafts, plan, roles)
         self.on_progress("refining_script", 95)
         return result
 

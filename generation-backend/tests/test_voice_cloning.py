@@ -32,7 +32,8 @@ def recording(seconds=4, silent=False):
 @pytest.fixture
 def env(tmp_path, monkeypatch):
     settings = Settings(database_url=f"sqlite:///{tmp_path / 'test.sqlite3'}", storage_dir=tmp_path / "assets",
-        voice_reference_dir=tmp_path / "references", audio_provider="local_http", tts_engine_id="qwen3-base")
+        voice_reference_dir=tmp_path / "references", audio_provider="local_http", tts_engine_id="qwen3-base",
+        allow_development_user=True)
     initialize(settings)
     app = create_app(settings)
     monkeypatch.setenv("TTS_INTERNAL_TOKEN", "test-internal-key")

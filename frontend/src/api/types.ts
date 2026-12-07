@@ -58,6 +58,7 @@ export interface RegisterResponse {
   display_name: string | null;
   status: UserStatus;
   created_at: string;
+  csrf_token?: string;
 }
 
 export interface LoginRequest {

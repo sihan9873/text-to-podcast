@@ -16,7 +16,12 @@ from .auth import router as auth_router
 from .config import Settings
 from .database import Database
 from .errors import ApiError
-from .security import CredentialValidationError, validate_password, validate_username
+from .security import (
+    CredentialValidationError,
+    validate_password,
+    validate_username,
+    verify_csrf_token,
+)
 from .users import router as users_router
 
 
@@ -59,7 +64,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allow_origins=app_settings.cors_origins,
         allow_credentials=True,
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-        allow_headers=["Content-Type", "Accept"],
+        allow_headers=["Content-Type", "Accept", "X-CSRF-Token"],
     )
 
     @app.middleware("http")
@@ -70,6 +75,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if ((not origin and request.headers.get("sec-fetch-site") == "cross-site") or origin and
                 origin not in app_settings.cors_origins and origin != f"{request.url.scheme}://{request.headers.get('host')}"):
                 return JSONResponse(status_code=403, content={"code": "CSRF_FAILED", "message": "请求来源校验失败"})
+            if app_settings.csrf_enabled and request.url.path not in ("/api/auth/login", "/api/auth/register"):
+                raw_token = request.cookies.get(app_settings.session_cookie_name)
+                if raw_token and not verify_csrf_token(
+                    raw_token,
+                    request.headers.get("x-csrf-token"),
+                    app_settings.csrf_secret,
+                ):
+                    body = (
+                        envelope(request, code="CSRF_FAILED", message="CSRF 校验失败")
+                        if is_v1(request)
+                        else {"code": "CSRF_FAILED", "message": "CSRF 校验失败"}
+                    )
+                    return JSONResponse(status_code=403, content=body)
         response = await call_next(request)
         response.headers["X-Request-ID"] = request.state.request_id
         return response
@@ -92,12 +110,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.exception_handler(ApiError)
     async def api_error_handler(request: Request, exc: ApiError) -> JSONResponse:
+        headers = {"Retry-After": str(app_settings.login_rate_limit_window_seconds)} if exc.status_code == 429 else None
         if is_v1(request):
-            return JSONResponse(status_code=exc.status_code, content=envelope(request, code=exc.code, message=exc.message))
+            return JSONResponse(status_code=exc.status_code, content=envelope(request, code=exc.code, message=exc.message), headers=headers)
         body: dict[str, object] = {"code": exc.code, "message": exc.message}
         if exc.details is not None:
             body["details"] = exc.details
-        return JSONResponse(status_code=exc.status_code, content=body)
+        return JSONResponse(status_code=exc.status_code, content=body, headers=headers)
 
     @app.exception_handler(RequestValidationError)
     async def validation_error_handler(

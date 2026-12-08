@@ -1,6 +1,10 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
+from email.message import Message
+from io import BytesIO
+import json
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
@@ -15,8 +19,9 @@ from app.db.models import Asset, Project, Script, SourceChunk, Task, User
 from app.db.seed import ROLE_ID
 from app.integrations import mock
 from app.integrations.contracts import GeneratedScript
+from app.integrations.local_llm import LocalLLMScriptGenerator
 from app.jobs import repository
-from app.jobs.handlers import publish_script
+from app.jobs.handlers import publish_audio, publish_script
 from app.main import create_app
 from app.worker import Worker
 
@@ -65,6 +70,72 @@ def submit_audio(e, pid, sid, key="audio-1"):
         json={"script_id": sid, "expected_script_version": 1, "expected_edit_revision": 1})
 
 
+def test_rename_project_updates_detail_and_list(env):
+    pid = create_project(env, text=False)
+    url = f"/api/v1/projects/{pid}"
+    renamed = env.client.patch(url, json={"title": "  第一期播客  "})
+    assert renamed.status_code == 200, renamed.text
+    saved = renamed.json()["data"]
+    assert saved["title"] == "第一期播客"
+    assert env.client.get(url).json()["data"]["updated_at"] == saved["updated_at"]
+    found = env.client.get("/api/v1/projects", params={"keyword": "第一期"}).json()["data"]["items"]
+    assert [(item["project_id"], item["title"]) for item in found] == [(pid, "第一期播客")]
+
+    source = env.client.put(f"{url}/source", json={"text": "需要保留的已提交原文。"}).json()["data"]
+    assert env.client.patch(url, json={"title": "已锁定原文的项目"}).status_code == 200
+    for body in ({"title": " "}, {"title": "名" * 101}, {"title": "试改", "source_text": "替换原文"}):
+        assert env.client.patch(url, json=body).status_code == 422
+    detail = env.client.get(url).json()["data"]
+    assert detail["title"] == "已锁定原文的项目"
+    assert detail["source_text"] == source["source_text"]
+    assert detail["source_hash"] == source["source_hash"]
+
+
+def test_one_minute_script_generation_target(env):
+    pid = create_project(env)
+    submitted = env.client.post(f"/api/v1/projects/{pid}/script/generate", headers={"Idempotency-Key": "one-minute"},
+        json={"roles": [{"profile_id": ROLE_ID, "role_key": "host"}], "target_minutes": 1})
+    assert submitted.status_code == 202, submitted.text
+    with env.db.sessions() as session:
+        task = session.get(Task, submitted.json()["data"]["task_id"])
+        preferences = task.input_snapshot["generation_preferences"]
+        assert (preferences["target_minutes"], preferences["target_characters"]) == (1, 240)
+
+
+def test_delete_project_removes_outputs_and_prevents_late_publish(env):
+    pid = create_project(env)
+    other = create_project(env, text=False)
+    sid = generate_script(env, pid, confirm=True)
+    audio = submit_audio(env, pid, sid).json()["data"]
+    assert env.worker.run_once()
+    result = env.client.get(audio["status_url"]).json()["data"]["result"]
+    assert env.client.get(result["download_url"]).status_code == 200
+    assert list(env.settings.storage_dir.glob("*.mp3"))
+
+    pending = submit_audio(env, pid, sid, key="late-audio").json()["data"]
+    job = repository.claim(env.db, env.settings)
+    assert job["id"] == pending["task_id"]
+    url = f"/api/v1/projects/{pid}"
+    removed = env.client.delete(url)
+    assert removed.status_code == 200, removed.text
+    assert removed.json()["data"] == {"deleted": True}
+
+    for path in (url, f"{url}/source/chunks", f"/api/v1/scripts/{sid}", audio["status_url"],
+                 pending["status_url"], f"/api/v1/audio-versions/{result['audio_version_id']}", result["download_url"]):
+        assert env.client.get(path).status_code == 404
+    assert env.client.delete(url).status_code == 404
+    assert [item["project_id"] for item in env.client.get("/api/v1/projects").json()["data"]["items"]] == [other]
+    with env.db.sessions() as session:
+        assert session.scalar(select(func.count()).select_from(SourceChunk).where(SourceChunk.project_id == pid)) == 0
+        assert session.get(Asset, result["asset_id"]) is None
+    generated = env.worker.audio_generator.generate(job["snapshot"])
+    with pytest.raises(BusinessError) as exc:
+        publish_audio(env.db, env.worker.storage, job, generated)
+    assert exc.value.code == "TASK_STATE_CONFLICT"
+    assert not list(env.settings.storage_dir.glob("*.mp3"))
+    assert env.client.delete(f"/api/v1/projects/{other}").status_code == 200
+
+
 def test_complete_flow_download_and_range(env):
     e = env
     assert e.client.get("/api/v1/health/ready").status_code == 200
@@ -95,6 +166,34 @@ def test_complete_flow_download_and_range(env):
     project = e.client.get(f"/api/v1/projects/{pid}").json()["data"]
     assert project["active_tasks"] == []
     assert project["latest_audio"]["status"] == "ready"
+
+
+def test_generated_pronunciation_reaches_the_audio_snapshot(env):
+    text, spoken_text = "单老师正在和大家交流。", "善老师正在和大家交流。"
+    script = {"title": "访谈", "summary": "访谈开场", "sentences": [
+        {"role_key": "host", "text": text, "spoken_text": spoken_text,
+         "pronunciations": [{"index": 0, "character": "单", "pinyin": "shan4"}]},
+        {"role_key": "host", "text": "大家好。"},
+    ]}
+    reply = BytesIO(json.dumps({"model_id": "test-model", "simulated": False, "script": script}).encode())
+    reply.headers = Message()
+    reply.headers["Content-Type"] = "application/json"
+    env.worker.script_generator = LocalLLMScriptGenerator(
+        {"base_url": "http://127.0.0.1:8003", "model_id": "test-model", "timeout_seconds": 10,
+         "max_new_tokens": 256}, opener=SimpleNamespace(open=lambda *_args, **_kwargs: reply),
+    )
+    pid = create_project(env)
+    sid = generate_script(env, pid, confirm=True)
+    sentences = env.client.get(f"/api/v1/scripts/{sid}").json()["data"]["sentences"]
+    assert [(line["text"], line["spoken_text"]) for line in sentences] == [(text, spoken_text), ("大家好。", None)]
+    assert sentences[0]["pronunciations"] == script["sentences"][0]["pronunciations"]
+    assert sentences[1]["pronunciations"] == []
+
+    accepted = submit_audio(env, pid, sid)
+    assert accepted.status_code == 202, accepted.text
+    with env.db.sessions() as session:
+        task = session.get(Task, accepted.json()["data"]["task_id"])
+        assert task.input_snapshot["script"]["sentences"] == sentences
 
 
 def test_source_is_immutable_and_nonblank(env):
@@ -174,6 +273,46 @@ def test_claim_only_once(env):
     with ThreadPoolExecutor(max_workers=2) as pool:
         jobs = list(pool.map(lambda _: repository.claim(env.db, env.settings), range(2)))
     assert sum(job is not None for job in jobs) == 1
+
+
+def test_audio_does_not_block_script_for_another_project(env):
+    first_project = create_project(env)
+    first_script = generate_script(env, first_project, confirm=True)
+    audio_response = submit_audio(env, first_project, first_script, key="blocking-audio")
+    assert audio_response.status_code == 202, audio_response.text
+    audio_task_id = audio_response.json()["data"]["task_id"]
+
+    second_project = create_project(env)
+    script_response = submit_script(env, second_project, key="parallel-script")
+    assert script_response.status_code == 202, script_response.text
+    script_task_id = script_response.json()["data"]["task_id"]
+
+    started = Event()
+    release = Event()
+
+    class BlockingAudio:
+        def generate(self, snapshot):
+            started.set()
+            assert release.wait(timeout=5), "test did not release blocked audio generation"
+            return mock.MockAudioGenerator(0).generate(snapshot)
+
+    audio_worker = Worker(env.db, env.settings, audio_generator=BlockingAudio(),
+                          task_types=("audio", "voice_preview"))
+    script_worker = Worker(env.db, env.settings, script_generator=mock.MockScriptGenerator(0),
+                           task_types=("script",))
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        audio_future = pool.submit(audio_worker.run_once)
+        assert started.wait(timeout=2), "audio worker did not claim the queued audio task"
+        script_future = pool.submit(script_worker.run_once)
+        assert script_future.result(timeout=2)
+        script_task = env.client.get(f"/api/v1/tasks/{script_task_id}").json()["data"]
+        audio_task = env.client.get(f"/api/v1/tasks/{audio_task_id}").json()["data"]
+        assert script_task["status"] == "succeeded"
+        assert audio_task["status"] == "running"
+        release.set()
+        assert audio_future.result(timeout=2)
+
+    assert env.client.get(f"/api/v1/tasks/{audio_task_id}").json()["data"]["status"] == "succeeded"
 
 
 def test_no_source_and_invalid_role(env):
@@ -273,6 +412,8 @@ def test_other_user_resources_are_hidden(env):
         pid = client.post("/api/v1/projects", json={"title": "private"}).json()["data"]["project_id"]
         assert client.put(f"/api/v1/projects/{pid}/source", json={"text": "private source"}).status_code == 200
     assert env.client.get(f"/api/v1/projects/{pid}").status_code == 404
+    assert env.client.patch(f"/api/v1/projects/{pid}", json={"title": "try"}).status_code == 404
+    assert env.client.delete(f"/api/v1/projects/{pid}").status_code == 404
     assert env.client.put(f"/api/v1/projects/{pid}/source", json={"text": "try"}).status_code == 404
     assert env.client.get(f"/api/v1/projects/{pid}/source/chunks").status_code == 404
     assert env.client.get("/api/v1/projects").json()["data"]["total"] == 0

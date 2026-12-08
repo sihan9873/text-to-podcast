@@ -2,6 +2,8 @@ from typing import Annotated, Generic, Literal, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from app.integrations.contracts import Pronunciation
+
 T = TypeVar("T")
 
 # JSON IDs are positive integers; reject booleans and floating-point values.
@@ -20,7 +22,7 @@ class Input(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
-class ProjectCreate(Input):
+class ProjectTitle(Input):
     title: str = Field(min_length=1, max_length=100)
 
     @field_validator("title")
@@ -29,6 +31,10 @@ class ProjectCreate(Input):
         if not value.strip():
             raise ValueError("标题不能全为空白")
         return value.strip()
+
+
+class ProjectCreate(ProjectTitle):
+    pass
 
 
 class SourceSubmit(Input):
@@ -98,7 +104,7 @@ class AudioGenerate(ConfirmScript):
 
 class TaskAccepted(BaseModel):
     task_id: Id
-    task_type: Literal["script", "audio"]
+    task_type: Literal["script", "audio", "voice_preview", "sentence_preview"]
     audio_action: Literal["full"] | None
     status: Literal["queued", "running", "succeeded", "failed"]
     script_id: Id | None
@@ -121,6 +127,8 @@ class SentenceView(BaseModel):
     sequence: int
     role_id: Id
     text: str
+    spoken_text: str | None = None
+    pronunciations: list[Pronunciation] = Field(default_factory=list)
     speed: float | None
     extra_params: dict
 

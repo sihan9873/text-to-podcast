@@ -1,11 +1,15 @@
 import * as React from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { Mic, Square } from 'lucide-react';
 import { AppButton } from '@/components/common/AppButton';
-import { voicesApi, type VoiceProfile } from '@/api/voices';
+import { voicesApi, type VoiceProfile, type VoiceReference } from '@/api/voices';
+import { ApiError } from '@/api/client';
 import { pollTask, newIdempotencyKey } from '@/api';
+import { useVoiceRecorder } from './useVoiceRecorder';
 
 const inputClass = 'w-full rounded-md border border-border bg-background px-3 py-2 text-sm';
 const isDemo = import.meta.env.DEV && import.meta.env.VITE_ENABLE_MOCK !== 'false';
+type Reference = { source: 'file' | 'recording'; audio: Blob; uploaded?: VoiceReference };
 
 export function VoiceLibrary() {
   const queryClient = useQueryClient();
@@ -13,47 +17,105 @@ export function VoiceLibrary() {
   const [name, setName] = React.useState('');
   const [text, setText] = React.useState('');
   const [language, setLanguage] = React.useState<'Chinese' | 'English'>('Chinese');
-  const [file, setFile] = React.useState<File | null>(null);
+  const [reference, setReference] = React.useState<Reference | null>(null);
   const [authorized, setAuthorized] = React.useState(false);
-  const [busy, setBusy] = React.useState(false);
+  const [busy, setBusy] = React.useState<'uploading' | 'saving' | null>(null);
   const [error, setError] = React.useState('');
   const [notice, setNotice] = React.useState('');
-  const assetRef = React.useRef<{ file: File; id: string } | null>(null);
   const busyRef = React.useRef(false);
   const fileInput = React.useRef<HTMLInputElement>(null);
+  const { phase, seconds, start, stop, cancel } = useVoiceRecorder();
+  const capturing = phase !== 'idle';
+  const pendingRecording = reference?.source === 'recording' && !reference.uploaded;
+  const captureStatus = {
+    idle: '',
+    requesting: '等待麦克风权限…',
+    recording: '录音中，接近 30 秒时自动停止。',
+    stopping: '正在结束录音…',
+  }[phase];
+  const uploadStatus = busy === 'uploading' ? '正在上传并转换为 WAV…'
+    : reference?.source === 'recording' && reference.uploaded
+      ? `录音已上传（${(reference.uploaded.duration_ms / 1000).toFixed(1)} 秒）`
+      : '';
+
+  async function uploadReference(sample: Reference) {
+    const uploaded = await voicesApi.upload(sample.audio);
+    setReference({ ...sample, uploaded });
+    return uploaded;
+  }
+
+  async function uploadRecording(audio: Blob) {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    setBusy('uploading');
+    setError('');
+    setNotice('');
+    const sample: Reference = { source: 'recording', audio };
+    setReference(sample);
+    if (fileInput.current) fileInput.current.value = '';
+    try {
+      await uploadReference(sample);
+    } catch (e) {
+      if (e instanceof ApiError && (e.code === 'INVALID_REFERENCE' || e.code === 'UPLOAD_TOO_LARGE')) {
+        setReference(null);
+      }
+      setError(e instanceof Error ? e.message : '录音上传失败');
+    } finally {
+      busyRef.current = false;
+      setBusy(null);
+    }
+  }
 
   async function save(event: React.FormEvent) {
     event.preventDefault();
-    if (busyRef.current || !file || !authorized) return;
+    if (busyRef.current || capturing || !reference || pendingRecording || !authorized) return;
     if (!name.trim() || !text.trim()) { setError('请填写声音名称与录音原文'); return; }
-    if (file.size > 10 * 1024 * 1024) { setError('录音不能超过 10 MiB'); return; }
-    busyRef.current = true; setBusy(true); setError(''); setNotice('');
+    if (reference.audio.size > 10 * 1024 * 1024) { setError('录音不能超过 10 MiB'); return; }
+    busyRef.current = true; setBusy('saving'); setError(''); setNotice('');
     try {
-      if (assetRef.current?.file !== file) {
-        const uploaded = await voicesApi.upload(file);
-        assetRef.current = { file, id: uploaded.asset_id };
-      }
-      await voicesApi.create({ name: name.trim(), reference_asset_id: assetRef.current!.id,
+      const { asset_id } = reference.uploaded ?? await uploadReference(reference);
+      await voicesApi.create({ name: name.trim(), reference_asset_id: asset_id,
         reference_text: text.trim(), language, authorized: true });
-      setName(''); setText(''); setFile(null); setAuthorized(false); assetRef.current = null;
+      setName(''); setText(''); setReference(null); setAuthorized(false);
       if (fileInput.current) fileInput.current.value = '';
       setNotice('声音已保存。试听满意后，在角色模板中选择该声音，再生成脚本。');
       await Promise.all(['voice-profiles', 'voices'].map(key => queryClient.invalidateQueries({ queryKey: [key] })));
     } catch (e) { setError(e instanceof Error ? e.message : '保存失败'); }
-    finally { busyRef.current = false; setBusy(false); }
+    finally { busyRef.current = false; setBusy(null); }
   }
 
   return <details className="rounded-xl border border-border bg-card p-5" open>
     <summary className="cursor-pointer font-semibold">我的克隆声音</summary>
-    <p className="my-3 text-sm text-muted-foreground">上传 3–30 秒、单人清晰说话的 WAV 或 MP3，并准确填写录音中的原话。声音仅供当前账号使用。</p>
+    <p className="my-3 text-sm text-muted-foreground">录制或上传 3–30 秒的单人清晰语音，并准确填写录音中的原话。声音仅供当前账号使用。</p>
     {isDemo && <p role="status" className="mb-3 text-sm text-muted-foreground">演示模式不保存录音或合成克隆语音。连接真实语音服务后可使用。</p>}
     {!isDemo && <form onSubmit={save} className="grid gap-3 sm:grid-cols-2">
-      <label className="space-y-1 text-sm">声音名称<input required maxLength={100} value={name} onChange={e => setName(e.target.value)} className={inputClass} disabled={busy} /></label>
-      <label className="space-y-1 text-sm">参考录音（最大 10 MiB）<input ref={fileInput} required type="file" accept="audio/wav,audio/mpeg,.wav,.mp3" onChange={e => { setFile(e.target.files?.[0] ?? null); assetRef.current = null; }} className={inputClass} disabled={busy} /></label>
-      <label className="space-y-1 text-sm sm:col-span-2">录音原文<textarea required maxLength={2000} rows={3} value={text} onChange={e => setText(e.target.value)} className={inputClass} disabled={busy} /></label>
-      <label className="space-y-1 text-sm">录音语言<select className={inputClass} value={language} disabled={busy} onChange={e => setLanguage(e.target.value as 'Chinese' | 'English')}><option value="Chinese">中文</option><option value="English">英文</option></select></label>
-      <label className="flex items-center gap-2 text-sm"><input type="checkbox" required checked={authorized} onChange={e => setAuthorized(e.target.checked)} disabled={busy} />这是本人的声音，或已获得说话人授权</label>
-      <AppButton type="submit" disabled={busy || !file || !authorized}>{busy ? '正在保存…' : '保存声音'}</AppButton>
+      <label className="space-y-1 text-sm">声音名称<input required maxLength={100} value={name} onChange={e => setName(e.target.value)} className={inputClass} disabled={!!busy} /></label>
+      <label className="space-y-1 text-sm">上传文件（WAV / MP3，最大 10 MiB）<input ref={fileInput} type="file" accept="audio/wav,audio/mpeg,.wav,.mp3" onChange={e => {
+        const file = e.target.files?.[0];
+        setReference(file ? { source: 'file', audio: file } : null);
+        setError('');
+        setNotice('');
+      }} className={inputClass} disabled={!!busy || capturing} /></label>
+      <div className="space-y-2 sm:col-span-2">
+        <label className="flex items-center gap-2 text-sm"><input type="checkbox" required checked={authorized} onChange={e => setAuthorized(e.target.checked)} disabled={!!busy || capturing} />这是本人的声音，或已获得说话人授权</label>
+        <div className="flex flex-wrap items-center gap-2">
+          {phase === 'idle' && <AppButton type="button" size="sm" variant="outline" disabled={!!busy || !authorized} onClick={() => {
+            setError('');
+            setNotice('');
+            void start(uploadRecording, setError);
+          }}><Mic />{reference?.source === 'recording' ? '重新录音' : '开始录音'}</AppButton>}
+          {phase === 'recording' && <AppButton type="button" size="sm" variant="outline" disabled={seconds < 3} onClick={stop}><Square />停止并上传</AppButton>}
+          {(phase === 'recording' || phase === 'requesting') && <AppButton type="button" size="sm" variant="ghost" onClick={cancel}>取消录音</AppButton>}
+          {!capturing && !busy && pendingRecording && <AppButton type="button" size="sm" variant="outline" disabled={!authorized} onClick={() => void uploadRecording(reference.audio)}>重试上传</AppButton>}
+          {phase === 'recording' && <span className="text-sm tabular-nums text-muted-foreground"><span className="sr-only">已录制</span>{seconds} 秒</span>}
+          <span role="status" className="text-sm text-muted-foreground">
+            {captureStatus || uploadStatus || (!authorized && '勾选授权后可录音，停止后自动上传。')}
+          </span>
+        </div>
+      </div>
+      <label className="space-y-1 text-sm sm:col-span-2">录音原文<textarea required maxLength={2000} rows={3} value={text} onChange={e => setText(e.target.value)} className={inputClass} disabled={busy === 'saving'} /></label>
+      <label className="space-y-1 text-sm">录音语言<select className={inputClass} value={language} disabled={!!busy} onChange={e => setLanguage(e.target.value as 'Chinese' | 'English')}><option value="Chinese">中文</option><option value="English">英文</option></select></label>
+      <AppButton type="submit" disabled={!!busy || capturing || !reference || pendingRecording || !authorized}>{busy === 'saving' ? '正在保存…' : '保存声音'}</AppButton>
     </form>}
     {error && <p role="alert" className="mt-3 text-sm text-destructive">{error}</p>}
     {notice && <p role="status" className="mt-3 text-sm">{notice}</p>}

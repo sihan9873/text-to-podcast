@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 from collections.abc import Callable
 from urllib.error import HTTPError, URLError
@@ -11,15 +12,18 @@ from urllib.request import ProxyHandler, Request, build_opener
 from pydantic import ValidationError
 
 from app.core.common import BusinessError
-from app.integrations.contracts import GeneratedScript, ScriptGenerator
+from app.integrations.contracts import GeneratedScript, GeneratedSentence, ScriptGenerator
 from app.services.source_segmentation import split_oversized_block
 
 PROMPT_VERSION = "podcast-script-v2-coherent-long-document"
 DIRECT_SOURCE_MAX_CHARACTERS = 5_000
 MODEL_CHUNK_TARGET_CHARACTERS = 3_500
 MODEL_REQUEST_MAX_CHARACTERS = 5_000
+# A script can include one structured pronunciation per character.
+MAX_SCRIPT_RESPONSE_BYTES = 512 * 1024
 MEMORY_BATCH_CHARACTERS = 4_200
 FINAL_DRAFT_CHARACTERS = 4_500
+logger = logging.getLogger(__name__)
 
 SCRIPT_CONTRACT = """只输出一个 JSON 对象，不要 Markdown、思考过程或解释。
 格式：{"title":"简短标题","summary":"一句摘要","sentences":[{"role_key":"角色标识","text":"口语化台词"}]}。
@@ -90,25 +94,48 @@ class LocalLLMClient:
             "require_all_roles": require_all_roles,
             "roles": [{k: role.get(k) for k in ("role_key", "name", "description")} for role in roles],
         }
-        request = Request(self.config["base_url"].rstrip("/") + "/v1/scripts/generate",
+        response = self._post("/v1/scripts/generate", payload, self.config["timeout_seconds"])
+        try:
+            if response["model_id"] != self.config["model_id"] or response.get("simulated") is not False:
+                raise ValueError("model identity mismatch")
+            result = GeneratedScript.model_validate(response["script"])
+            allowed = {r["role_key"] for r in roles}
+            actual = {s.role_key for s in result.sentences}
+            if (not actual or not actual <= allowed or (require_all_roles and actual != allowed)
+                    or any(not s.text.strip() for s in result.sentences)
+                    or not result.title.strip() or sum(len(s.text) for s in result.sentences) > 5_000):
+                raise ValueError("invalid script")
+            return result
+        except (ValueError, KeyError, TypeError) as exc:
+            raise BusinessError("LLM_INVALID_RESPONSE", "LLM 未返回符合脚本契约的结果") from exc
+
+    def annotate(self, sentences: list[GeneratedSentence]) -> list[GeneratedSentence]:
+        result = []
+        for batch in _annotation_batches(sentences):
+            response = self._post("/v1/pronunciations/annotate", {"texts": [line.text for line in batch]},
+                                  min(self.config["timeout_seconds"], 10))
+            try:
+                annotations = response["sentences"]
+                if not isinstance(annotations, list) or len(annotations) != len(batch):
+                    raise ValueError("invalid annotation count")
+                for line, annotation in zip(batch, annotations):
+                    if not isinstance(annotation, dict) or annotation.keys() - {"pronunciations", "spoken_text"}:
+                        raise ValueError("invalid annotation fields")
+                    result.append(GeneratedSentence.model_validate({**line.model_dump(), **annotation}))
+            except (ValueError, KeyError, TypeError) as exc:
+                raise BusinessError("LLM_INVALID_RESPONSE", "LLM 未返回符合纠音契约的结果") from exc
+        return result
+
+    def _post(self, path, payload, timeout):
+        request = Request(self.config["base_url"].rstrip("/") + path,
                           data=json.dumps(payload, ensure_ascii=False).encode(),
                           headers={"Content-Type": "application/json"})
         try:
-            with self.opener.open(request, timeout=self.config["timeout_seconds"]) as reply:
-                raw = reply.read(256 * 1024 + 1)
-                if len(raw) > 256 * 1024 or reply.headers.get_content_type() != "application/json":
+            with self.opener.open(request, timeout=timeout) as reply:
+                raw = reply.read(MAX_SCRIPT_RESPONSE_BYTES + 1)
+                if len(raw) > MAX_SCRIPT_RESPONSE_BYTES or reply.headers.get_content_type() != "application/json":
                     raise ValueError("invalid response")
-                response = json.loads(raw)
-                if response["model_id"] != self.config["model_id"] or response.get("simulated") is not False:
-                    raise ValueError("model identity mismatch")
-                result = GeneratedScript.model_validate(response["script"])
-                allowed = {r["role_key"] for r in roles}
-                actual = {s.role_key for s in result.sentences}
-                if (not actual or not actual <= allowed or (require_all_roles and actual != allowed)
-                        or any(not s.text.strip() for s in result.sentences)
-                        or not result.title.strip() or sum(len(s.text) for s in result.sentences) > 5_000):
-                    raise ValueError("invalid script")
-                return result
+                return json.loads(raw)
         except HTTPError as exc:
             message = None
             try:
@@ -130,6 +157,18 @@ class LocalLLMClient:
             raise BusinessError(code, "无法连接本地 LLM 服务或读取响应超时") from exc
         except (ValueError, KeyError, TypeError, ValidationError) as exc:
             raise BusinessError("LLM_INVALID_RESPONSE", "LLM 未返回符合脚本契约的结果") from exc
+
+
+def _annotation_batches(sentences):
+    batch, length = [], 0
+    for line in sentences:
+        if len(batch) == 200 or length + len(line.text) > MODEL_REQUEST_MAX_CHARACTERS:
+            yield batch
+            batch, length = [], 0
+        batch.append(line)
+        length += len(line.text)
+    if batch:
+        yield batch
 
 
 class LocalLLMScriptGenerator:
@@ -299,6 +338,9 @@ class CoherentLongDocumentScriptGenerator:
 class VerbatimScriptGenerator:
     """Slice only: concatenating all spoken text reconstructs the source exactly."""
 
+    def __init__(self, client=None):
+        self.client = client
+
     def generate(self, snapshot: dict) -> GeneratedScript:
         source = snapshot["source_text"]
         roles = snapshot["roles"]
@@ -339,15 +381,20 @@ class VerbatimScriptGenerator:
                 raise BusinessError("SOURCE_TOO_SHORT", "原文不足以分配给所有主持人")
             cut = min(cuts, key=lambda i: abs(i - len(text) // 2))
             lines[index:index + 1] = [text[:cut], text[cut:]]
-        return GeneratedScript(title=source.strip()[:40], summary="原文朗读，内容逐字保留。",
-            sentences=[{"role_key": roles[i % len(roles)]["role_key"], "text": text}
-                       for i, text in enumerate(lines)])
+        sentences = [GeneratedSentence(role_key=roles[i % len(roles)]["role_key"], text=text)
+                     for i, text in enumerate(lines)]
+        if self.client is not None:
+            try:
+                sentences = self.client.annotate(sentences)
+            except BusinessError as exc:
+                logger.warning("Verbatim pronunciation annotation unavailable: %s", exc.code)
+        return GeneratedScript(title=source.strip()[:40], summary="原文朗读，内容逐字保留。", sentences=sentences)
 
 
 def script_generator_for_snapshot(snapshot: dict, on_progress=None) -> ScriptGenerator:
-    if snapshot.get("generation_mode") == "verbatim":
-        return VerbatimScriptGenerator()
     config = snapshot.get("llm_config", {"provider": "mock"})
+    if snapshot.get("generation_mode") == "verbatim":
+        return VerbatimScriptGenerator(LocalLLMClient(config) if config["provider"] == "local_http" else None)
     if config["provider"] == "local_http":
         if snapshot.get("generation_mode") == "summary" or len(snapshot.get("source_text", "")) > DIRECT_SOURCE_MAX_CHARACTERS:
             return CoherentLongDocumentScriptGenerator(config, on_progress)

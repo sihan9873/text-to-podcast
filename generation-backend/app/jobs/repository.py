@@ -122,10 +122,16 @@ def submit(session, user_id, project_id, task_type, body, key, settings):
         return accepted(task), 202
 
 
-def claim(database, settings):
+def claim(database, settings, task_types=None):
+    """Atomically claim the oldest queued task, optionally from selected queues."""
+    allowed = tuple(task_types) if task_types is not None else None
+    if allowed is not None and not allowed:
+        return None
     with database.sessions() as session, transaction(session):
-        task = session.scalar(select(Task).where(Task.status == "queued").order_by(Task.created_at, Task.id)
-                              .limit(1).with_for_update(skip_locked=True))
+        query = select(Task).where(Task.status == "queued")
+        if allowed is not None:
+            query = query.where(Task.task_type.in_(allowed))
+        task = session.scalar(query.order_by(Task.created_at, Task.id).limit(1).with_for_update(skip_locked=True))
         if task is None:
             return None
         token = new_token()
@@ -161,8 +167,16 @@ def progress(database, task_id, token, stage, percent, completed_sentences=None)
         return changed == 1
 
 
+def _lock_task_project(session, task_id):
+    # Match the lock order used by publishing results and deleting projects.
+    project_id = session.scalar(select(Task.project_id).where(Task.id == task_id))
+    if project_id is not None:
+        session.scalar(select(Project.id).where(Project.id == project_id).with_for_update())
+
+
 def fail(database, task_id, token, code, message):
     with database.sessions() as session, transaction(session):
+        _lock_task_project(session, task_id)
         task = session.scalar(select(Task).where(Task.id == task_id, Task.status == "running", Task.lease_token == token).with_for_update())
         if task is None:
             return False
@@ -183,6 +197,7 @@ def recover_expired(database):
     for task_id, token in expired:
         # 再检查到期条件，避免扫描后心跳已经续租却误报失败。
         with database.sessions() as session, transaction(session):
+            _lock_task_project(session, task_id)
             task = session.scalar(select(Task).where(Task.id == task_id, Task.status == "running",
                 Task.lease_token == token, Task.lease_expires_at < utcnow()).with_for_update())
             if task is None:

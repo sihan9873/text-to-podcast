@@ -67,6 +67,19 @@ conda run --no-capture-output -n podcast-llm python scripts/demo_llm_service.py 
 `/docs`。返回 `{model_id, simulated: false, script: {title, summary, sentences}}`。
 角色采用稳定的 `role_key`，服务不接受数据库 ID 或音色配置，不导入后端业务代码。
 
+脚本生成后，LLM 服务先按词组词典和常见语境标注多音字，再用离线 CPU 模型 g2pM 推断词典未覆盖的读音。
+已有环境需安装最新版 `llm/requirements.txt` 中的依赖并重启 LLM 服务。词典和注音模型随 Python 包安装。
+例如「银行」的「行」标记为 `hang2`，「行走」的「行」标记为 `xing2`。
+台词的可选 `pronunciations` 字段包含 `index`、`character` 和 `pinyin`。`index` 是从零开始的
+Unicode 字符位置，`pinyin` 的末位数字表示声调，`5` 表示轻声。详见 [pypinyin API](https://pypinyin.readthedocs.io/zh-cn/v0.55.0/api.html)。
+
+词典或语境规则确定了读音且有已知同音字时，服务可返回 `spoken_text`，例如「单老师」对应「善老师」。
+上下文模型的推断用于脚本页标注。脚本页保留原台词，「纠音与试听」可查看、修改或清除替换。
+生成后端保存标注，逐句试听和整期合成均使用已保存的朗读替换。
+保留原文模式使用 `POST /v1/pronunciations/annotate` 为拆分后的台词标注。该接口无需加载生成模型，
+每次接收最多 200 句、总计 5000 字符的 `texts`，按输入顺序返回标注与朗读替换。
+已有草稿可在脚本页重新标注，已保存的手动朗读替换会保留。
+
 ## 3. 连接业务后端
 
 在 backend 的 `.env` 中设置下列值，保留数据库、存储和已有 TTS 配置。
@@ -87,7 +100,7 @@ LOCAL_LLM_MAX_NEW_TOKENS=1536
 conda run --no-capture-output -n podcast-backend python -m app.bootstrap
 ```
 
-分别启动（或重启）业务 API 和 Worker：
+分别启动（或重启）业务 API、脚本 Worker 与音频 Worker：
 
 ```bash
 conda run --no-capture-output -n podcast-backend python -m uvicorn app.main:app \
@@ -95,7 +108,11 @@ conda run --no-capture-output -n podcast-backend python -m uvicorn app.main:app 
 ```
 
 ```bash
-conda run --no-capture-output -n podcast-backend python -m app.worker
+conda run --no-capture-output -n podcast-backend python -m app.worker --queue script
+```
+
+```bash
+conda run --no-capture-output -n podcast-backend python -m app.worker --queue audio
 ```
 
 `Settings()` 的代码默认保留 Mock；部署示例 `.env.example` 已选择真实 Qwen。

@@ -7,9 +7,13 @@ const call = async (path, method = 'GET', body, headers = {}) => {
 await call('/auth/login', 'POST', { username: 'demo', password: 'TextCast123' });
 const list = await call('/projects'); assert.equal(list.total, 4);
 const p = await call('/projects', 'POST', { title: '测试播客' });
+const renamed = await call(`/projects/${p.project_id}`, 'PATCH', { title: '  测试播客新名称  ' });
+assert.equal(renamed.title, '测试播客新名称');
+assert.equal((await call(`/projects/${p.project_id}`)).title, renamed.title);
+assert.equal((await call(`/projects?keyword=${encodeURIComponent(renamed.title)}`)).items[0]?.project_id, p.project_id);
 await call(`/projects/${p.project_id}/source`, 'PUT', { text: '这是一段用于验证播客生成的原文。欢迎收听。' });
 const profiles = await call('/roles');
-const task = await call(`/projects/${p.project_id}/script/generate`, 'POST', { roles: profiles.items.slice(0, 2).map((r, i) => ({ profile_id: r.profile_id, role_key: `speaker_${i}` })) }, { 'Idempotency-Key': 'test-script' });
+const task = await call(`/projects/${p.project_id}/script/generate`, 'POST', { target_minutes: 1, roles: profiles.items.slice(0, 2).map((r, i) => ({ profile_id: r.profile_id, role_key: `speaker_${i}` })) }, { 'Idempotency-Key': 'test-script' });
 const repeated = await call(`/projects/${p.project_id}/script/generate`, 'POST', { roles: [] }, { 'Idempotency-Key': 'test-script' }); assert.equal(task.task_id, repeated.task_id);
 await new Promise(r => setTimeout(r, 3100));
 const done = await call(`/tasks/${task.task_id}`); assert.equal(done.status, 'succeeded');
@@ -31,4 +35,9 @@ const mergedVersion = await call(`/audio-versions/${audio.audio_version_id}`); a
 const chosen = await call(`/audio-sentences/${lines.sentences[0].audio_sentence_id}/candidates`); assert.equal(chosen.items[0].status, 'accepted'); assert.equal(chosen.items[0].is_current, true);
 const repeatedAfterMerge = await call(`/audio-candidates/${regenerated.candidate_id}/decision`, 'POST', { expected_selection_revision: 1, choice: 'use_candidate' }); assert.equal(repeatedAfterMerge.selection_revision, 2);
 const stream = await dispatch(new Request(`http://localhost${detail.play_url}`, { headers: { Range: 'bytes=0-43' } })); assert.equal(stream.status, 206); assert.equal((await stream.arrayBuffer()).byteLength, 44);
-console.log('PASS: projects, source, roles, script generation, idempotency, confirmation, audio generation, candidates, WAV Range');
+assert.equal((await call(`/projects/${p.project_id}`, 'DELETE')).deleted, true);
+assert.equal((await call('/projects')).total, list.total);
+for (const path of [`/api/projects/${p.project_id}`, `/api/scripts/${done.script_id}`, `/api/tasks/${audio.task_id}`, detail.play_url]) {
+  assert.equal((await dispatch(new Request(`http://localhost${path}`))).status, 404);
+}
+console.log('PASS: projects, source, roles, script generation, idempotency, confirmation, audio generation, candidates, WAV Range, project deletion');

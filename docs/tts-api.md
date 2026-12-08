@@ -22,8 +22,9 @@ Qwen 默认另限 120。当前适配器仅支持 speed=1.0/WAV；不开放风格
 422 字段/音色/能力错误，503 资源/设备/加载/内存/忙碌，500 推理或输出无效。
 错误 JSON 不能当音频保存。实际字段以各服务 /openapi.json 为准。
 
-backend 按 sequence 排序、校验所有角色与台词，再按引擎上限保留原文分块，
+backend 按 sequence 排序、校验所有角色与台词，再按引擎上限对 `spoken_text` 或原文分块，
 串行合成和校验 WAV、重采样，角色切换插入静音，最后 FFmpeg 编码并解码验证 MP3。
+脚本审核可通过业务 API `POST /api/v1/scripts/{script_id}/sentences/{sentence_id}/preview` 提交试听任务。请求提供 `expected_script_version`、`expected_edit_revision`、`text` 和可选的 `spoken_text`、`voice_config`，并带有 `Idempotency-Key`。任务完成后返回试听音频的播放 URL。
 发布器才负责数据库与文件保存；出错抛 BusinessError，不回退固定素材。
 
 配置在提交任务时冻结；外部模型/别名尚未实现不可变版本管理，需部署者记录。

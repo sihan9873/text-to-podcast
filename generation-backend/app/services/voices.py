@@ -13,23 +13,39 @@ from sqlalchemy import func, select
 
 from app.core.common import BusinessError, iso, new_token
 from app.db.database import transaction
-from app.db.models import Asset, Task, User, VoiceProfile, VoiceVersion
+from app.db.models import Asset, ScriptRole, ScriptSentence, Task, User, VoiceProfile, VoiceVersion
 from app.integrations.local_tts import LocalTTSAudioGenerator, audio_config
-from app.services.views import accepted
+from app.services.views import accepted, owned_script
 
 MAX_UPLOAD = 10 * 1024 * 1024
+
+
+def _reference_format(content):
+    if content.startswith(b"RIFF") and content[8:12] == b"WAVE":
+        return "wav"
+    if content.startswith(b"ID3") or (len(content) > 1 and content[0] == 255 and content[1] & 224 == 224):
+        return "mp3"
+    if content.startswith(b"\x1a\x45\xdf\xa3"):
+        return "webm"
+    if content.startswith(b"OggS"):
+        return "ogg"
+    if content[4:8] == b"ftyp":
+        return "mov"
+    raise BusinessError("INVALID_REFERENCE", "仅接受可解码的 WAV、MP3、WebM、Ogg 或 MP4 录音", 422)
 
 
 def normalize_reference(content, settings):
     if not content or len(content) > MAX_UPLOAD:
         raise BusinessError("INVALID_REFERENCE", "录音不能为空且不能超过 10 MiB", 422)
-    kind = "wav" if content.startswith(b"RIFF") and content[8:12] == b"WAVE" else "mp3"
-    if kind == "mp3" and not (content.startswith(b"ID3") or content[0] == 255 and len(content) > 1 and content[1] & 224 == 224):
-        raise BusinessError("INVALID_REFERENCE", "仅接受可解码的 WAV/MP3 录音", 422)
+    kind = _reference_format(content)
+    input_args = ["-protocol_whitelist", "pipe", "-f", kind, "-i", "pipe:0"]
+    if kind == "mov":
+        # MP4 metadata can follow the audio. Cache stdin for seeking without allowing file or network URLs.
+        input_args = ["-protocol_whitelist", "cache,pipe", "-read_ahead_limit", str(MAX_UPLOAD),
+                      "-f", kind, "-enable_drefs", "0", "-i", "cache:pipe:0"]
     try:
-        # Force input format and pipe-only protocols: uploaded playlists cannot fetch URLs.
         result = subprocess.run([settings.ffmpeg_binary, "-hide_banner", "-loglevel", "error", "-nostdin",
-            "-protocol_whitelist", "pipe", "-f", kind, "-i", "pipe:0", "-t", "30.1", "-ac", "1", "-ar", "24000",
+            *input_args, "-vn", "-t", "30.1", "-ac", "1", "-ar", "24000",
             "-f", "s16le", "pipe:1"], input=content, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20, check=True)
     except FileNotFoundError as exc:
         raise BusinessError("TTS_ENCODER_UNAVAILABLE", "需先配置 FFmpeg", 503) from exc
@@ -159,6 +175,49 @@ def prepare_clones(session, user_id, script, settings):
     return references
 
 
+def preview_capacity(session, user_id, settings):
+    queued = select(func.count()).select_from(Task).where(Task.status.in_(["queued", "running"]))
+    if session.scalar(queued.where(Task.user_id == user_id)) >= 2 or session.scalar(queued) >= settings.max_pending_tasks:
+        raise BusinessError("QUEUE_FULL", "已有生成任务，请等待完成后再试听", 429)
+
+
+def submit_sentence_preview(session, user_id, script_id, sentence_id, body, key, settings, validate_voice):
+    if settings.audio_provider != "local_http" or settings.tts_engine_id == "mock":
+        raise BusinessError("TTS_UNSUPPORTED_FEATURE", "当前部署未启用逐句试听", 422)
+    signature = json.dumps({"script_id": script_id, "sentence_id": sentence_id, "body": body.model_dump()}, sort_keys=True)
+    digest = hashlib.sha256(signature.encode()).hexdigest()
+    with transaction(session):
+        script = owned_script(session, script_id, user_id, lock_project=True)
+        session.scalar(select(User).where(User.id == user_id).with_for_update())
+        existing = session.scalar(select(Task).where(Task.user_id == user_id, Task.idempotency_key == key))
+        if existing:
+            if existing.request_hash != digest:
+                raise BusinessError("IDEMPOTENCY_CONFLICT", "同一幂等键不能用于不同请求")
+            return accepted(existing), 200 if existing.status in ("succeeded", "failed") else 202
+        if script.version != body.expected_script_version or script.edit_revision != body.expected_edit_revision:
+            raise BusinessError("REVISION_CONFLICT", "脚本已变化，请刷新后重试")
+        sentence = session.get(ScriptSentence, sentence_id)
+        if sentence is None or sentence.script_id != script.id:
+            raise BusinessError("RESOURCE_NOT_FOUND", "台词不存在", 404)
+        preview_capacity(session, user_id, settings)
+        role = session.get(ScriptRole, sentence.role_id)
+        voice = body.voice_config if body.voice_config is not None else role.voice_config
+        validate_voice(session, user_id, voice, settings)
+        preview = {
+            "roles": [{"role_id": role.id, "voice_config": deepcopy(voice)}],
+            "sentences": [{"sequence": 1, "role_id": role.id, "text": body.text,
+                           "spoken_text": body.spoken_text, "speed": sentence.speed}],
+        }
+        refs = prepare_clones(session, user_id, preview, settings)
+        task = Task(user_id=user_id, project_id=script.project_id, script_id=script.id, task_type="sentence_preview",
+                    input_snapshot={"script": preview, "clone_references": refs, "audio_config": audio_config(settings),
+                                    "script_simulated": script.llm_snapshot.get("simulated", True)},
+                    request_hash=digest, idempotency_key=key, total_sentences=1)
+        session.add(task)
+        session.flush()
+        return accepted(task), 202
+
+
 def submit_preview(session, user_id, profile_id, body, key, settings):
     signature = json.dumps({"voice_profile_id": profile_id, "text": body.text}, sort_keys=True)
     digest = hashlib.sha256(signature.encode()).hexdigest()
@@ -171,10 +230,7 @@ def submit_preview(session, user_id, profile_id, body, key, settings):
             return accepted(existing), 200 if existing.status in ("succeeded", "failed") else 202
         profile = owned_voice(session, user_id, profile_id)
         view = voice_view(session, profile)
-        active = session.scalar(select(func.count()).select_from(Task).where(Task.user_id == user_id, Task.status.in_(["queued", "running"])))
-        total = session.scalar(select(func.count()).select_from(Task).where(Task.status.in_(["queued", "running"])))
-        if active >= 2 or total >= settings.max_pending_tasks:
-            raise BusinessError("QUEUE_FULL", "已有生成任务，请稍后试听", 429)
+        preview_capacity(session, user_id, settings)
         script = {"roles": [{"role_id": 1, "voice_config": {"tts_provider": "local_http", "tts_model": "qwen3-base", "voice_id": view["voice_id"], "speed": 1.0}}],
                   "sentences": [{"role_id": 1, "sequence": 1, "text": body.text}]}
         refs = prepare_clones(session, user_id, script, settings)

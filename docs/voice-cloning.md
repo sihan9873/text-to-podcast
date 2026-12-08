@@ -4,13 +4,15 @@
 
 ## 当前可用的代码流程
 
-登录 → 角色模板页的“我的克隆声音” → 上传 WAV/MP3 → 填写录音原文并确认声音使用授权 → 保存 → 输入新文本试听 → 新建角色模板并选择克隆声音 → 创建项目、提交原文 → 选择角色生成脚本 → 审核、确认 → 生成全文音频 → 播放/下载 MP3。
+登录 → 角色模板页的“我的克隆声音” → 上传 WAV/MP3，或勾选声音使用授权后用麦克风录音 → 填写录音原文并保存 → 输入新文本试听 → 新建角色模板并选择克隆声音 → 创建项目、提交原文 → 选择角色生成脚本 → 审核、确认 → 生成全文音频 → 播放/下载 MP3。
 
-首版使用 Qwen3-TTS **Base**，可让不同角色绑定不同克隆声音。CustomVoice 预设声音流程保留，但同一个 TTS 进程不同时启用两套模型；预设与克隆混用尚未实现。克隆不需要训练，不包含自动转写或浏览器录音。录音原文由用户填写，须与录音一致。
+浏览器录音需要 HTTPS 或 localhost。允许麦克风权限后录制至少 3 秒，点击“停止并上传”即可由服务端转换并保存为 WAV。录音接近 30 秒时会自动停止并上传，之后可填写原文并保存声音。
+
+首版使用 Qwen3-TTS **Base**，可让不同角色绑定不同克隆声音。CustomVoice 预设声音流程保留，但同一个 TTS 进程不同时启用两套模型；预设与克隆混用尚未实现。克隆不需要训练，录音原文由用户填写，须与录音一致。
 
 ## 部署前提
 
-- FFmpeg 可执行文件需支持 WAV/MP3 解码和 libmp3lame 编码。
+- FFmpeg 可执行文件需支持 WAV、MP3、WebM、Ogg、MP4 音频解码和 libmp3lame 编码。
 - TTS 使用已有兼容的 Qwen SDK / PyTorch 环境和本地 Base 权重；不得将 CustomVoice 路径当作 Base 使用。服务不会自动下载模型。
 - 账号、生成服务、LLM、TTS 保持独立进程与环境。浏览器只访问前端的同源 `/api`。
 - 本版本参考素材通过同机私有目录共享：TTS 进程只需读取权限，API 负责写入。API、Worker、TTS 的 `VOICE_REFERENCE_DIR` 填写同一绝对路径。
@@ -56,10 +58,11 @@ TTS 配置由进程环境读取。使用 shell 导出，或在本机配置文件
 # backend/
 python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 
-# generation-backend/：先迁移，再分别开 API 和 Worker 两个终端
+# generation-backend/：先迁移，再分别启动 API、脚本 Worker 和音频 Worker
 python -m app.bootstrap
 python -m uvicorn app.main:app --host 127.0.0.1 --port 8001
-python -m app.worker
+python -m app.worker --queue script
+python -m app.worker --queue audio
 
 # tts/，显式导出上述环境变量后
 python -m uvicorn tts_service.configured:configured_app --factory --host 127.0.0.1 --port 8002
@@ -75,7 +78,7 @@ python -m uvicorn tts_service.configured:configured_app --factory --host 127.0.0
 
 | 接口 | 请求 / 行为 |
 | --- | --- |
-| `POST /api/v1/voice-references` | 原始 WAV/MP3 请求体，最大 10 MiB；返回 `asset_id`、`duration_ms` |
+| `POST /api/v1/voice-references` | 原始 WAV/MP3 文件或 WebM/Ogg/MP4 浏览器录音，最大 10 MiB；返回 `asset_id`、`duration_ms` |
 | `POST /api/v1/voice-profiles` | JSON：`name`、`reference_asset_id`、`reference_text`、`language`（Chinese/English）、`authorized:true` |
 | `GET /api/v1/voice-profiles` | 当前用户列表，`data.items` |
 | `GET /api/v1/voice-profiles/{id}` | 当前用户声音详情 |
@@ -94,7 +97,7 @@ python -m uvicorn tts_service.configured:configured_app --factory --host 127.0.0
 
 ## 数据和版本规则
 
-- 录音只接受可解码 WAV/MP3，转换为 24 kHz、单声道、PCM16 WAV；解码后须为 3–30 秒，接近静音的输入拒绝。输入格式强制固定，FFmpeg 禁止从录音中加载外部协议资源。
+- WAV、MP3、WebM、Ogg 和 MP4 音频统一转换为 24 kHz、单声道、PCM16 WAV；解码后须为 3–30 秒，接近静音的输入拒绝。输入格式强制固定，FFmpeg 禁止从录音中加载外部协议资源。
 - `VoiceProfile` 负责名称和状态，`VoiceVersion` 保存不可变素材引用、原文、语言和授权时间。首版修改录音/原文需另存新声音。
 - 模板、脚本、任务和音频版本保留声音版本引用；任务额外冻结录音哈希、原文和模型部署指纹。修改模板不影响已有脚本，编辑脚本需先取消确认并增加修订号。
 - 声音停用后阻止新任务选择；已受理任务按快照执行，历史 MP3 保留播放。首版仅提供停用，不物理删除被历史记录引用的声音。

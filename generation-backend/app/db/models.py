@@ -114,6 +114,8 @@ class ScriptSentence(Record, Base):
     role_id: Mapped[int] = mapped_column(ForeignKey("script_roles.id"))
     sequence: Mapped[int] = mapped_column(Integer)
     text: Mapped[str] = mapped_column(Text)
+    spoken_text: Mapped[str | None] = mapped_column(Text)
+    pronunciation_hints: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
     speed: Mapped[float | None]
     extra_params: Mapped[dict] = mapped_column(JSON, default=dict)
     __table_args__ = (UniqueConstraint("script_id", "sequence"), CheckConstraint("sequence > 0"), {"sqlite_autoincrement": True})
@@ -149,7 +151,7 @@ class Task(Record, Base):
     __table_args__ = (UniqueConstraint("user_id", "idempotency_key"),
                       Index("ix_tasks_queue", "status", "created_at", "id"),
                       CheckConstraint("status IN ('queued','running','succeeded','failed')", name="ck_task_status"),
-                      CheckConstraint("(task_type = 'voice_preview' AND project_id IS NULL AND voice_version_id IS NOT NULL) OR (task_type IN ('script','audio') AND project_id IS NOT NULL AND voice_version_id IS NULL)", name="ck_task_subject"),
+                      CheckConstraint("(task_type = 'voice_preview' AND project_id IS NULL AND voice_version_id IS NOT NULL) OR (task_type IN ('script','audio','sentence_preview') AND project_id IS NOT NULL AND voice_version_id IS NULL)", name="ck_task_subject"),
                       {"sqlite_autoincrement": True})
 
 

@@ -12,7 +12,9 @@ def locked_task(session, job):
     project = session.scalar(select(Project).where(Project.id == job["project_id"]).with_for_update())
     task = session.scalar(select(Task).where(Task.id == job["id"], Task.status == "running",
         Task.lease_token == job["token"], Task.lease_expires_at > utcnow()).with_for_update())
-    if task is None or (task.task_type != "voice_preview" and (project is None or project.active_task_id != task.id)):
+    if task is None or (task.task_type != "voice_preview" and project is None) or (
+        task.task_type in ("script", "audio") and project.active_task_id != task.id
+    ):
         raise BusinessError("TASK_STATE_CONFLICT", "任务已失效，拒绝发布过期结果")
     return task, project
 
@@ -48,7 +50,9 @@ def publish_script(database, job, generated):
             session.flush()
             mapping[r["role_key"]] = item.id
         session.add_all([ScriptSentence(script_id=script.id, role_id=mapping[line.role_key], sequence=i + 1,
-            text=line.text, speed=None, extra_params={}) for i, line in enumerate(generated.sentences)])
+            text=line.text, spoken_text=line.spoken_text if line.spoken_text != line.text else None,
+            pronunciation_hints=line.pronunciation_hints(),
+            speed=None, extra_params={}) for i, line in enumerate(generated.sentences)])
         project.current_script_id, task.script_id = script.id, script.id
         complete(task, project, {"script_id": script.id, "version": version,
             "edit_revision": 1, "sentence_count": len(generated.sentences)})
@@ -62,19 +66,19 @@ def publish_audio(database, storage, job, generated):
         with database.sessions() as session, transaction(session):
             task, project = locked_task(session, job)
             audio = session.get(AudioVersion, task.audio_version_id) if task.audio_version_id is not None else None
-            preview = task.task_type == "voice_preview"
+            preview = task.task_type in ("voice_preview", "sentence_preview")
             if not preview and (audio is None or audio.status != "running"):
                 raise BusinessError("TASK_STATE_CONFLICT", "音频版本状态不匹配")
             asset = Asset(user_id=task.user_id, object_key=key, size_bytes=size,
                 duration_ms=generated.duration_ms, sha256=sha, metadata_json=deepcopy(generated.metadata),
-                kind="voice_preview" if preview else "full_audio")
+                kind=task.task_type if preview else "full_audio")
             session.add(asset)
             session.flush()
             if audio is not None:
                 audio.status, audio.selection_revision, audio.current_asset_id = "ready", 1, asset.id
             task.result_asset_id = asset.id
             task.completed_sentences = task.total_sentences
-            complete(task, project, {"audio_version_id": audio.id if audio else None, "version": audio.version if audio else None,
+            complete(task, None if preview else project, {"audio_version_id": audio.id if audio else None, "version": audio.version if audio else None,
                 "selection_revision": 1, "asset_id": asset.id,
                 "play_url": f"/api/v1/audio-assets/{asset.id}/play",
                 "download_url": f"/api/v1/audio-assets/{asset.id}/download"})

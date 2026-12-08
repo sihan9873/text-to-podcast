@@ -20,7 +20,9 @@ PathId = Annotated[int, Path(gt=0)]
 def capabilities(request: Request, user: UserDep):
     settings = request.app.state.settings
     return envelope(request, {"audio_preview": False, "sentence_audio": False,
-        "voice_cloning": settings.audio_provider == "local_http" and settings.tts_engine_id == "qwen3-base"})
+        "voice_cloning": settings.audio_provider == "local_http" and settings.tts_engine_id == "qwen3-base",
+        "pronunciation_annotation": settings.llm_provider == "local_http",
+        "sentence_preview": settings.audio_provider == "local_http" and settings.tts_engine_id != "mock"})
 
 
 def owned_role(session, user, profile_id):

@@ -12,11 +12,11 @@ def owned_project(session, project_id, user_id, lock=False):
     return project
 
 
-def owned_script(session, script_id, user_id):
+def owned_script(session, script_id, user_id, lock_project=False):
     script = session.get(Script, script_id)
     if script is None:
         raise BusinessError("RESOURCE_NOT_FOUND", "脚本不存在", 404)
-    owned_project(session, script.project_id, user_id)
+    owned_project(session, script.project_id, user_id, lock=lock_project)
     return script
 
 
@@ -30,7 +30,9 @@ def script_view(session, script):
         "roles": [{"role_id": r.id, "profile_id": r.profile_id, "role_key": r.role_key, "name": r.name,
                    "description": r.description, "voice_config": r.voice_config} for r in roles],
         "sentences": [{"sentence_id": s.id, "sequence": s.sequence, "role_id": s.role_id,
-                       "text": s.text, "speed": s.speed, "extra_params": s.extra_params} for s in sentences],
+                       "text": s.text, "spoken_text": s.spoken_text, "speed": s.speed,
+                       "pronunciations": (s.pronunciation_hints or {}).get("pronunciations", []),
+                       "extra_params": s.extra_params} for s in sentences],
         "created_at": iso(script.created_at), "updated_at": iso(script.updated_at)}
 
 
@@ -57,7 +59,8 @@ def project_view(session, project):
     current = session.get(Script, project.current_script_id) if project.current_script_id else None
     confirmed = session.get(Script, project.confirmed_script_id) if project.confirmed_script_id else None
     latest = session.scalar(select(AudioVersion).where(AudioVersion.project_id == project.id).order_by(AudioVersion.version.desc()).limit(1))
-    active = session.scalars(select(Task).where(Task.project_id == project.id, Task.status.in_(["queued", "running"]))).all()
+    active = session.scalars(select(Task).where(Task.project_id == project.id, Task.task_type.in_(["script", "audio"]),
+                                               Task.status.in_(["queued", "running"]))).all()
     def brief(script):
         return {"script_id": script.id, "version": script.version, "edit_revision": script.edit_revision,
                 "status": script.status} if script else None

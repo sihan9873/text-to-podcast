@@ -1,13 +1,16 @@
 import hashlib
+import logging
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 
 from app.core.common import BusinessError, iso, utcnow
 from app.db.database import transaction
-from app.db.models import Project, SourceChunk
+from app.db.models import Asset, AudioVersion, Project, Script, ScriptRole, ScriptSentence, SourceChunk, Task
 from app.db.seed import MODEL_ID
 from app.services.views import owned_project, project_view
 from app.services.source_segmentation import segment_source
+
+logger = logging.getLogger(__name__)
 
 
 def create_project(session, user_id, title):
@@ -17,6 +20,47 @@ def create_project(session, user_id, title):
         session.flush()
         return {"project_id": project.id, "title": project.title, "source_submitted": False,
                 "created_at": iso(project.created_at), "updated_at": iso(project.updated_at)}
+
+
+def rename_project(session, user_id, project_id, title):
+    with transaction(session):
+        project = owned_project(session, project_id, user_id, lock=True)
+        project.title = title
+        session.flush()
+        return {"project_id": project.id, "title": project.title, "updated_at": iso(project.updated_at)}
+
+
+def delete_project(session, user_id, project_id, storage):
+    with transaction(session):
+        project = owned_project(session, project_id, user_id, lock=True)
+        script_ids = select(Script.id).where(Script.project_id == project_id)
+        asset_ids = select(Task.result_asset_id).where(Task.project_id == project_id).union(
+            select(AudioVersion.current_asset_id).where(AudioVersion.project_id == project_id)
+        )
+        assets = session.scalars(select(Asset).where(
+            Asset.id.in_(asset_ids), Asset.user_id == user_id, Asset.kind.in_(("full_audio", "sentence_preview")),
+            ~select(Task.id).where(Task.result_asset_id == Asset.id, Task.project_id.is_distinct_from(project_id)).exists(),
+            ~select(AudioVersion.id).where(AudioVersion.current_asset_id == Asset.id, AudioVersion.project_id != project_id).exists(),
+        )).all()
+
+        # Break the references from the project back to its tasks and scripts before deleting them.
+        project.active_task_id = project.current_script_id = project.confirmed_script_id = None
+        session.flush()
+        session.execute(delete(Task).where(Task.project_id == project_id))
+        session.execute(delete(AudioVersion).where(AudioVersion.project_id == project_id))
+        session.execute(delete(ScriptSentence).where(ScriptSentence.script_id.in_(script_ids)))
+        session.execute(delete(ScriptRole).where(ScriptRole.script_id.in_(script_ids)))
+        session.execute(delete(Script).where(Script.project_id == project_id))
+        session.delete(project)  # The database also removes the project's source chunks.
+        for asset in assets:
+            session.delete(asset)
+
+    # Remove files only after commit so rollback leaves existing downloads intact.
+    for asset in assets:
+        try:
+            storage.path(asset.object_key).unlink(missing_ok=True)
+        except (OSError, BusinessError):
+            logger.warning("Audio file cleanup failed for deleted asset %s", asset.id, exc_info=True)
 
 
 def _plan(body):

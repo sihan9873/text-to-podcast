@@ -21,7 +21,7 @@ from app.integrations import mock
 from app.integrations.contracts import GeneratedScript
 from app.integrations.local_llm import LocalLLMScriptGenerator
 from app.jobs import repository
-from app.jobs.handlers import publish_script
+from app.jobs.handlers import publish_audio, publish_script
 from app.main import create_app
 from app.worker import Worker
 
@@ -68,6 +68,72 @@ def generate_script(e, pid, confirm=False):
 def submit_audio(e, pid, sid, key="audio-1"):
     return e.client.post(f"/api/v1/projects/{pid}/audio/generate", headers={"Idempotency-Key": key},
         json={"script_id": sid, "expected_script_version": 1, "expected_edit_revision": 1})
+
+
+def test_rename_project_updates_detail_and_list(env):
+    pid = create_project(env, text=False)
+    url = f"/api/v1/projects/{pid}"
+    renamed = env.client.patch(url, json={"title": "  第一期播客  "})
+    assert renamed.status_code == 200, renamed.text
+    saved = renamed.json()["data"]
+    assert saved["title"] == "第一期播客"
+    assert env.client.get(url).json()["data"]["updated_at"] == saved["updated_at"]
+    found = env.client.get("/api/v1/projects", params={"keyword": "第一期"}).json()["data"]["items"]
+    assert [(item["project_id"], item["title"]) for item in found] == [(pid, "第一期播客")]
+
+    source = env.client.put(f"{url}/source", json={"text": "需要保留的已提交原文。"}).json()["data"]
+    assert env.client.patch(url, json={"title": "已锁定原文的项目"}).status_code == 200
+    for body in ({"title": " "}, {"title": "名" * 101}, {"title": "试改", "source_text": "替换原文"}):
+        assert env.client.patch(url, json=body).status_code == 422
+    detail = env.client.get(url).json()["data"]
+    assert detail["title"] == "已锁定原文的项目"
+    assert detail["source_text"] == source["source_text"]
+    assert detail["source_hash"] == source["source_hash"]
+
+
+def test_one_minute_script_generation_target(env):
+    pid = create_project(env)
+    submitted = env.client.post(f"/api/v1/projects/{pid}/script/generate", headers={"Idempotency-Key": "one-minute"},
+        json={"roles": [{"profile_id": ROLE_ID, "role_key": "host"}], "target_minutes": 1})
+    assert submitted.status_code == 202, submitted.text
+    with env.db.sessions() as session:
+        task = session.get(Task, submitted.json()["data"]["task_id"])
+        preferences = task.input_snapshot["generation_preferences"]
+        assert (preferences["target_minutes"], preferences["target_characters"]) == (1, 240)
+
+
+def test_delete_project_removes_outputs_and_prevents_late_publish(env):
+    pid = create_project(env)
+    other = create_project(env, text=False)
+    sid = generate_script(env, pid, confirm=True)
+    audio = submit_audio(env, pid, sid).json()["data"]
+    assert env.worker.run_once()
+    result = env.client.get(audio["status_url"]).json()["data"]["result"]
+    assert env.client.get(result["download_url"]).status_code == 200
+    assert list(env.settings.storage_dir.glob("*.mp3"))
+
+    pending = submit_audio(env, pid, sid, key="late-audio").json()["data"]
+    job = repository.claim(env.db, env.settings)
+    assert job["id"] == pending["task_id"]
+    url = f"/api/v1/projects/{pid}"
+    removed = env.client.delete(url)
+    assert removed.status_code == 200, removed.text
+    assert removed.json()["data"] == {"deleted": True}
+
+    for path in (url, f"{url}/source/chunks", f"/api/v1/scripts/{sid}", audio["status_url"],
+                 pending["status_url"], f"/api/v1/audio-versions/{result['audio_version_id']}", result["download_url"]):
+        assert env.client.get(path).status_code == 404
+    assert env.client.delete(url).status_code == 404
+    assert [item["project_id"] for item in env.client.get("/api/v1/projects").json()["data"]["items"]] == [other]
+    with env.db.sessions() as session:
+        assert session.scalar(select(func.count()).select_from(SourceChunk).where(SourceChunk.project_id == pid)) == 0
+        assert session.get(Asset, result["asset_id"]) is None
+    generated = env.worker.audio_generator.generate(job["snapshot"])
+    with pytest.raises(BusinessError) as exc:
+        publish_audio(env.db, env.worker.storage, job, generated)
+    assert exc.value.code == "TASK_STATE_CONFLICT"
+    assert not list(env.settings.storage_dir.glob("*.mp3"))
+    assert env.client.delete(f"/api/v1/projects/{other}").status_code == 200
 
 
 def test_complete_flow_download_and_range(env):
@@ -346,6 +412,8 @@ def test_other_user_resources_are_hidden(env):
         pid = client.post("/api/v1/projects", json={"title": "private"}).json()["data"]["project_id"]
         assert client.put(f"/api/v1/projects/{pid}/source", json={"text": "private source"}).status_code == 200
     assert env.client.get(f"/api/v1/projects/{pid}").status_code == 404
+    assert env.client.patch(f"/api/v1/projects/{pid}", json={"title": "try"}).status_code == 404
+    assert env.client.delete(f"/api/v1/projects/{pid}").status_code == 404
     assert env.client.put(f"/api/v1/projects/{pid}/source", json={"text": "try"}).status_code == 404
     assert env.client.get(f"/api/v1/projects/{pid}/source/chunks").status_code == 404
     assert env.client.get("/api/v1/projects").json()["data"]["total"] == 0

@@ -187,8 +187,8 @@ def submit_sentence_preview(session, user_id, script_id, sentence_id, body, key,
     signature = json.dumps({"script_id": script_id, "sentence_id": sentence_id, "body": body.model_dump()}, sort_keys=True)
     digest = hashlib.sha256(signature.encode()).hexdigest()
     with transaction(session):
+        script = owned_script(session, script_id, user_id, lock_project=True)
         session.scalar(select(User).where(User.id == user_id).with_for_update())
-        script = owned_script(session, script_id, user_id)
         existing = session.scalar(select(Task).where(Task.user_id == user_id, Task.idempotency_key == key))
         if existing:
             if existing.request_hash != digest:

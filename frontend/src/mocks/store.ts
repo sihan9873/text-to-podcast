@@ -11,6 +11,11 @@ export const sentences: Record<string, AudioSentenceItem[]> = {};
 export const candidates: Record<string, CandidateItem[]> = {};
 export const tasks: TaskDetail[] = [];
 export const sourceChunks: Record<string, SourceChunkPreview[]> = {};
+export const assetProjects = new Map<string, string>();
+export function makeAudioAsset(projectId: string, asset = id('asset')) {
+  assetProjects.set(asset, projectId);
+  return asset;
+}
 export function makeProject(title: string): ProjectDetail {
   const project_id = id('project');
   const project: ProjectDetail = { project_id, title, source_text: null, source_type: null, source_name: null, source_asset_id: null, source_hash: null, source_submitted: false, source_submitted_at: null, source_character_count: null, source_estimated_seconds: null, source_chunk_count: 0, segmentation_mode: null, target_minutes: null, chars_per_minute: null, llm_config: { project_id, model_id: 'model_demo', credential_source: 'platform', credential_id: null, params: { temperature: 0.7 }, available: true, unavailable_reason: null }, current_script: null, confirmed_script: null, latest_audio: null, active_tasks: [], created_at: now(), updated_at: now() };
@@ -24,7 +29,7 @@ export function makeScript(project: ProjectDetail, selected = roles.slice(0, 2).
   scripts.unshift(script); project.current_script = script; project.updated_at = now(); return script;
 }
 export function makeAudio(script: ScriptDetail, status: AudioVersionDetail['status'] = 'ready') {
-  const audio_version_id = id('audio'); const asset = id('asset');
+  const audio_version_id = id('audio'); const asset = makeAudioAsset(script.project_id);
   const version: AudioVersionDetail = { audio_version_id, project_id: script.project_id, version: versions.filter(v => v.project_id === script.project_id).length + 1, script_id: script.script_id, script_version: script.version, script_edit_revision: script.edit_revision, status, selection_revision: 1, current_asset_id: status === 'ready' ? asset : null, duration_ms: 4000 * script.sentences.length, size_bytes: 64044 * script.sentences.length, download_url: `/api/audio-assets/${asset}/download`, play_url: playUrl(asset), script_snapshot: structuredClone(script) as unknown as Record<string, unknown>, config_snapshot: {}, source_script_changed: false, active_tasks: [], created_at: now(), updated_at: now() };
   sentences[audio_version_id] = script.sentences.map(s => ({ audio_sentence_id: id('audio_sentence'), source_sentence_id: s.sentence_id, sequence: s.sequence, text: s.text, role: script.roles.find(r => r.role_id === s.role_id)!, current_params: {}, status: status === 'ready' ? 'succeeded' : status === 'failed' ? 'failed' : 'queued', current_asset_id: asset, play_url: playUrl(asset), duration_ms: 4000, error_message: status === 'failed' ? '模拟：语音服务暂时不可用，请重试。' : null, has_ready_candidates: false }));
   versions.unshift(version); projects.find(p => p.project_id === script.project_id)!.latest_audio = version; return version;
@@ -57,7 +62,7 @@ revision.roles[1].voice_config.speed = 0.95;
 for (const version of versions.filter(v => v.status === 'ready')) {
   const sentence = sentences[version.audio_version_id][0];
   candidates[sentence.audio_sentence_id] = [1, 2].map(index => {
-    const asset = `candidate_demo_${index}`;
+    const asset = makeAudioAsset(version.project_id, `candidate_demo_${index}`);
     return { candidate_id: id('candidate'), task_id: id('task'), status: 'ready', base_asset_id: sentence.current_asset_id!, base_selection_revision: version.selection_revision, asset_id: asset, play_url: playUrl(asset), duration_ms: 4000, is_current: false, is_stale: false, created_at: now(), decided_at: null };
   });
   sentence.has_ready_candidates = true;

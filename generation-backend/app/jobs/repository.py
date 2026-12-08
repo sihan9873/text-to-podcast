@@ -167,8 +167,16 @@ def progress(database, task_id, token, stage, percent, completed_sentences=None)
         return changed == 1
 
 
+def _lock_task_project(session, task_id):
+    # Match the lock order used by publishing results and deleting projects.
+    project_id = session.scalar(select(Task.project_id).where(Task.id == task_id))
+    if project_id is not None:
+        session.scalar(select(Project.id).where(Project.id == project_id).with_for_update())
+
+
 def fail(database, task_id, token, code, message):
     with database.sessions() as session, transaction(session):
+        _lock_task_project(session, task_id)
         task = session.scalar(select(Task).where(Task.id == task_id, Task.status == "running", Task.lease_token == token).with_for_update())
         if task is None:
             return False
@@ -189,6 +197,7 @@ def recover_expired(database):
     for task_id, token in expired:
         # 再检查到期条件，避免扫描后心跳已经续租却误报失败。
         with database.sessions() as session, transaction(session):
+            _lock_task_project(session, task_id)
             task = session.scalar(select(Task).where(Task.id == task_id, Task.status == "running",
                 Task.lease_token == token, Task.lease_expires_at < utcnow()).with_for_update())
             if task is None:

@@ -12,11 +12,11 @@ def owned_project(session, project_id, user_id, lock=False):
     return project
 
 
-def owned_script(session, script_id, user_id):
+def owned_script(session, script_id, user_id, lock_project=False):
     script = session.get(Script, script_id)
     if script is None:
         raise BusinessError("RESOURCE_NOT_FOUND", "脚本不存在", 404)
-    owned_project(session, script.project_id, user_id)
+    owned_project(session, script.project_id, user_id, lock=lock_project)
     return script
 
 

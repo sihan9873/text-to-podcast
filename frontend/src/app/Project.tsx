@@ -2,8 +2,8 @@ import { GenerationEstimate, useGenerationConfirmation } from "@/components/comm
 // src/Project.tsx
 import * as React from "react"
 import { StatusBadge } from "@/components/common/StatusBadge"
-import { FileText, Loader2, AlertCircle } from "lucide-react"
-import { useQuery, useQueryClient } from "@tanstack/react-query"
+import { FileText, Loader2, AlertCircle, Pencil, Trash2 } from "lucide-react"
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 
 import { cn } from "@/lib/utils"
 import { AppButton } from "@/components/common/AppButton"
@@ -17,7 +17,9 @@ import {
   tasksApi,
   ApiError,
   newIdempotencyKey,
-  //type ProjectDetail,
+  type Paginated,
+  type ProjectDetail,
+  type ProjectListItem,
   type ScriptListItem,
   type AudioVersionListItem,
   type ActiveTaskSummary,
@@ -292,7 +294,7 @@ function GenerateDialog({ projectId, sourceText, onClose, onSubmitted }: Generat
               onChange={(event) => setTargetMinutes(Number(event.target.value))}
               className="h-10 w-full rounded-lg border border-input bg-card px-3"
             >
-              {[5, 10, 15, 20].map((value) => <option key={value} value={value}>{value} 分钟</option>)}
+              {[1, 5, 10, 15, 20].map((value) => <option key={value} value={value}>{value} 分钟</option>)}
             </select>
           </label>
           <label className="text-sm">
@@ -335,9 +337,113 @@ function GenerateDialog({ projectId, sourceText, onClose, onSubmitted }: Generat
 // Project page
 // ============================================================
 
+function ProjectTitle({ projectId, title }: { projectId: string; title: string }) {
+  const queryClient = useQueryClient()
+  const [draft, setDraft] = React.useState<string | null>(null)
+  const [validationError, setValidationError] = React.useState("")
+  const errorId = React.useId()
+  const rename = useMutation({
+    mutationFn: (name: string) => projectsApi.rename(projectId, name),
+    onSuccess: async (updated) => {
+      const queryKey = ["project", projectId]
+      await queryClient.cancelQueries({ queryKey, exact: true })
+      queryClient.setQueryData<ProjectDetail>(queryKey, (project) => project && { ...project, ...updated })
+      void queryClient.invalidateQueries({ queryKey, exact: true })
+      void queryClient.invalidateQueries({ queryKey: ["projects"] })
+    },
+  })
+
+  function closeEditor() {
+    setDraft(null)
+    setValidationError("")
+    rename.reset()
+  }
+
+  if (draft === null) {
+    return <div className="flex min-w-0 items-center gap-2">
+      <h1 onDoubleClick={() => setDraft(title)} title="双击重命名" className="min-w-0 cursor-text break-words text-2xl font-semibold tracking-tight">
+        {title}
+      </h1>
+      <AppButton type="button" variant="ghost" size="icon" className="shrink-0" aria-label="重命名项目" title="重命名项目" onClick={() => setDraft(title)}>
+        <Pencil />
+      </AppButton>
+    </div>
+  }
+
+  const error = validationError || rename.error?.message
+  return <form onSubmit={(event) => {
+    event.preventDefault()
+    if (rename.isPending) return
+    const name = draft.trim()
+    if (!name || [...name].length > 100) {
+      setValidationError("项目名称需为 1–100 个字符")
+      return
+    }
+    if (name === title) {
+      closeEditor()
+      return
+    }
+    rename.mutate(name, { onSuccess: closeEditor })
+  }} className="space-y-1" aria-label="重命名项目">
+    <div className="flex flex-wrap items-center gap-2">
+      <input autoFocus onFocus={(event) => event.currentTarget.select()} aria-label="项目名称"
+        aria-invalid={!!error} aria-describedby={error ? errorId : undefined}
+        value={draft} readOnly={rename.isPending}
+        onChange={(event) => {
+          setDraft(event.target.value)
+          setValidationError("")
+          if (rename.isError) rename.reset()
+        }}
+        onKeyDown={(event) => {
+          if (event.key === "Escape" && !event.nativeEvent.isComposing && !rename.isPending) closeEditor()
+        }}
+        className="min-w-0 w-80 max-w-full rounded-lg border border-input bg-background px-3 py-1.5 text-lg font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      />
+      <AppButton type="submit" size="sm" disabled={rename.isPending}>{rename.isPending ? "保存中…" : "保存"}</AppButton>
+      <AppButton type="button" size="sm" variant="ghost" onClick={closeEditor} disabled={rename.isPending}>取消</AppButton>
+    </div>
+    {error && <p id={errorId} role="alert" className="text-sm text-destructive">{error}</p>}
+  </form>
+}
+
+function DeleteProjectButton({ projectId, title, onDeleted }: { projectId: string; title: string; onDeleted: () => void }) {
+  const queryClient = useQueryClient()
+  const deletion = useMutation({
+    mutationFn: async () => {
+      try {
+        await projectsApi.remove(projectId)
+      } catch (error) {
+        if (!(error instanceof ApiError && error.status === 404)) throw error
+      }
+    },
+    onSuccess: async () => {
+      const projects = { queryKey: ["projects"] }
+      await queryClient.cancelQueries(projects)
+      queryClient.setQueriesData<Paginated<ProjectListItem>>(projects, (list) => {
+        if (!list?.items.some((project) => project.project_id === projectId)) return list
+        return { ...list, total: list.total - 1, items: list.items.filter((project) => project.project_id !== projectId) }
+      })
+      queryClient.removeQueries({ queryKey: ["project", projectId], exact: true })
+      void queryClient.invalidateQueries(projects)
+    },
+  })
+
+  return <div className="shrink-0">
+    <AppButton type="button" size="sm" variant="ghost" className="text-destructive hover:text-destructive" disabled={deletion.isPending} onClick={() => {
+      if (window.confirm(`确定删除「${title}」？项目原文、脚本、音频和生成任务将一并删除，无法恢复。`)) {
+        deletion.mutate(undefined, { onSuccess: onDeleted })
+      }
+    }}>
+      {deletion.isPending ? <Loader2 className="animate-spin" /> : <Trash2 />}
+      {deletion.isPending ? "删除中…" : "删除项目"}
+    </AppButton>
+    {deletion.isError && <p role="alert" className="mt-1 max-w-52 text-sm text-destructive">{deletion.error.message}</p>}
+  </div>
+}
+
 export interface ProjectPageProps {
   projectId: string
-  onNavigate: (href: string) => void
+  onNavigate: (href: string, options?: { replace?: boolean }) => void
 }
 
 export default function ProjectPage({ projectId, onNavigate }: ProjectPageProps) {
@@ -439,11 +545,9 @@ export default function ProjectPage({ projectId, onNavigate }: ProjectPageProps)
   return (
     <div className="mx-auto max-w-5xl space-y-6">
       {/* Header */}
-      <div className="flex items-start justify-between">
-        <div className="flex-1">
-          <h1 className="text-2xl font-semibold tracking-tight">
-            {project.title}
-          </h1>
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0 flex-1">
+          <ProjectTitle key={project.project_id} projectId={project.project_id} title={project.title} />
           <p className="mt-1 text-sm text-muted-foreground">
             创建于 {new Date(project.created_at).toLocaleDateString("zh-CN")}
             {project.updated_at !== project.created_at && (
@@ -454,6 +558,8 @@ export default function ProjectPage({ projectId, onNavigate }: ProjectPageProps)
             )}
           </p>
         </div>
+        <DeleteProjectButton key={project.project_id} projectId={project.project_id} title={project.title}
+          onDeleted={() => onNavigate("/projects", { replace: true })} />
       </div>
 
       {/* 原文 */}

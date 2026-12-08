@@ -6,7 +6,7 @@ from fastapi import APIRouter, Query, Request
 
 from app.api.dependencies import SessionDep, UserDep
 from app.core.common import envelope
-from app.schemas import Envelope, ProjectCreate, SourceSubmit
+from app.schemas import Envelope, ProjectCreate, ProjectTitle, SourceSubmit
 from app.services import projects
 from app.services.views import owned_project, project_view
 
@@ -30,6 +30,17 @@ def listing(request: Request, session: SessionDep, user: UserDep,
 @router.get("/{project_id}", response_model=Envelope[dict], summary="项目详情与任务恢复")
 def detail(project_id: PathId, request: Request, session: SessionDep, user: UserDep):
     return envelope(request, project_view(session, owned_project(session, project_id, user)))
+
+
+@router.patch("/{project_id}", response_model=Envelope[dict], summary="重命名项目")
+def rename(project_id: PathId, body: ProjectTitle, request: Request, session: SessionDep, user: UserDep):
+    return envelope(request, projects.rename_project(session, user, project_id, body.title))
+
+
+@router.delete("/{project_id}", response_model=Envelope[dict], summary="删除项目")
+def delete(project_id: PathId, request: Request, session: SessionDep, user: UserDep):
+    projects.delete_project(session, user, project_id, request.app.state.storage)
+    return envelope(request, {"deleted": True})
 
 
 @router.post("/{project_id}/source/preview", response_model=Envelope[dict], summary="预览长文档分段")

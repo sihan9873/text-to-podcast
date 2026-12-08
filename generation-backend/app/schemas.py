@@ -22,7 +22,7 @@ class Input(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
-class ProjectCreate(Input):
+class ProjectTitle(Input):
     title: str = Field(min_length=1, max_length=100)
 
     @field_validator("title")
@@ -31,6 +31,10 @@ class ProjectCreate(Input):
         if not value.strip():
             raise ValueError("标题不能全为空白")
         return value.strip()
+
+
+class ProjectCreate(ProjectTitle):
+    pass
 
 
 class SourceSubmit(Input):

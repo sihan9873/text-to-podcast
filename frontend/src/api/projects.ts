@@ -27,6 +27,11 @@ export const projectsApi = {
   /** P-03 项目详情 */
   detail: (projectId: string) => http.get<ProjectDetail>(`/projects/${projectId}`),
 
+  rename: (projectId: string, title: string) =>
+    http.patch<Pick<ProjectDetail, 'project_id' | 'title' | 'updated_at'>>(`/projects/${projectId}`, { title }),
+
+  remove: (projectId: string) => http.delete<{ deleted: true }>(`/projects/${projectId}`),
+
   /** P-04 提交文本原文 */
   submitSource: (projectId: string, body: SubmitSourceRequest) =>
     http.put<SourceResponse>(`/projects/${projectId}/source`, body),

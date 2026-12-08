@@ -2,7 +2,7 @@ import { mockAuth, isMockAuthenticated, unauthenticated } from './auth.ts';
 import { HttpResponse } from 'msw';
 import { voices } from './voices.ts';
 import type { TaskDetail, TaskAccepted, CredentialItem, SaveScriptRequest, GenerateScriptRequest, SaveLlmConfigRequest, CreateRoleRequest, SegmentationMode, SourceType } from '../api/types';
-import { projects, scripts, versions, sentences, candidates, tasks, roles, sourceChunks, makeProject, makeScript, makeAudio, now, id, playUrl } from './store.ts';
+import { projects, scripts, versions, sentences, candidates, tasks, roles, sourceChunks, assetProjects, makeProject, makeScript, makeAudio, makeAudioAsset, now, id, playUrl } from './store.ts';
 import { segmentSourceLocally } from '../features/source-input/segmentation.ts';
 
 const ok = (data: unknown, status = 200) => HttpResponse.json({ code: 'OK', message: 'success', data, request_id: id('req'), timestamp: now() }, { status });
@@ -10,7 +10,25 @@ const fail = (message: string, status = 400, code = status === 404 ? 'NOT_FOUND'
 const credentials: CredentialItem[] = [];
 
 const pending = new Map<string, { start: number; finish: () => void }>();
-const dedup = new Map<string, unknown>();
+const dedup = new Map<string, TaskAccepted>();
+
+function removeProject(projectId: string) {
+  for (const version of versions.filter(item => item.project_id === projectId)) {
+    for (const sentence of sentences[version.audio_version_id]) delete candidates[sentence.audio_sentence_id];
+    delete sentences[version.audio_version_id];
+  }
+  const taskIds = new Set(tasks.filter(task => task.project_id === projectId).map(task => task.task_id));
+  for (const taskId of taskIds) pending.delete(taskId);
+  for (const [key, task] of dedup) if (taskIds.has(task.task_id)) dedup.delete(key);
+  for (const [assetId, owner] of assetProjects) if (owner === projectId) assetProjects.delete(assetId);
+  for (const collection of [projects, scripts, versions, tasks]) {
+    for (let i = collection.length - 1; i >= 0; i--) {
+      if (collection[i].project_id === projectId) collection.splice(i, 1);
+    }
+  }
+  delete sourceChunks[projectId];
+}
+
 function accepted(task: TaskDetail): TaskAccepted { return { task_id: task.task_id, task_type: task.task_type, audio_action: task.audio_action, status: task.status, script_id: task.script_id, audio_version_id: task.audio_version_id, candidate_id: (task.result?.candidate_id as string) ?? null, status_url: `/api/tasks/${task.task_id}` }; }
 function advance() {
   for (const task of tasks) {
@@ -67,6 +85,21 @@ export async function dispatch(request: Request): Promise<Response> {
     if (!key && method === 'GET') return ok(page(projects.filter(p => p.title.includes(url.searchParams.get('keyword') ?? '')).map(p => ({ ...p, current_script_id: p.current_script?.script_id ?? null, confirmed_script_id: p.confirmed_script?.script_id ?? null, latest_audio_version_id: p.latest_audio?.audio_version_id ?? null })), url));
     if (!key && method === 'POST') return typeof body.title === 'string' && body.title.trim() ? ok(makeProject(body.title.trim()), 201) : fail('项目标题不能为空');
     const project = projects.find(p => p.project_id === key); if (!project) return fail('项目不存在', 404);
+    if (!action && method === 'PATCH') {
+      const { title } = body;
+      if (Object.keys(body).length !== 1 || typeof title !== 'string' || !title.trim() || [...title].length > 100) {
+        return fail('项目名称需为 1–100 个字符', 422, 'INVALID_INPUT');
+      }
+      if (project.title !== title.trim()) {
+        project.title = title.trim();
+        project.updated_at = now();
+      }
+      return ok({ project_id: project.project_id, title: project.title, updated_at: project.updated_at });
+    }
+    if (!action && method === 'DELETE') {
+      removeProject(project.project_id);
+      return ok({ deleted: true });
+    }
     if (!action) return ok({ ...project, active_tasks: tasks.filter(t => t.project_id === key && ['queued', 'running'].includes(t.status)).map(t => ({ ...accepted(t), stage: t.stage })) });
     if (action === 'llm-config') { if (method === 'PUT') Object.assign(project.llm_config, body as unknown as SaveLlmConfigRequest); return ok(project.llm_config); }
     if (action === 'source') {
@@ -103,7 +136,9 @@ export async function dispatch(request: Request): Promise<Response> {
       const script = scripts.find(s => s.script_id === body.script_id && s.project_id === key); if (!script) return fail('脚本不存在', 404);
       if (script.version !== body.expected_script_version || script.edit_revision !== body.expected_edit_revision) return fail('脚本已修改，请刷新', 409);
       if (script.status !== 'confirmed') return fail('请先确认脚本', 409);
-      if (child === 'preview') return accept(queue(key, { audio_action: 'preview', script_id: script.script_id }, task => { task.result = { play_url: playUrl('preview') }; }));
+      if (child === 'preview') return accept(queue(key, { audio_action: 'preview', script_id: script.script_id }, task => {
+        task.result = { play_url: playUrl(makeAudioAsset(key)) };
+      }));
       const version = makeAudio(script, 'queued');
       return accept(queue(key, { audio_action: 'full', script_id: script.script_id, audio_version_id: version.audio_version_id, total_sentences: script.sentences.length }, task => { completeAudio(version.audio_version_id); task.result = { audio_version_id: version.audio_version_id }; }));
     }
@@ -160,7 +195,11 @@ export async function dispatch(request: Request): Promise<Response> {
     if (body.expected_selection_revision !== version.selection_revision) return fail('音频版本已变化，请刷新', 409);
     const candidate = { candidate_id: id('candidate'), task_id: '', status: 'pending' as const, base_asset_id: sentence.current_asset_id!, base_selection_revision: version.selection_revision, asset_id: null, play_url: null, duration_ms: null, is_current: false, is_stale: false, created_at: now(), decided_at: null };
     list.unshift(candidate);
-    const result = queue(version.project_id, { audio_action: 'regenerate', audio_version_id: version.audio_version_id, audio_sentence_id: key, result: { candidate_id: candidate.candidate_id } }, () => { Object.assign(candidate, { status: 'ready', asset_id: id('asset'), play_url: playUrl(candidate.asset_id ?? 'candidate'), duration_ms: 4000 }); sentence.has_ready_candidates = true; }); candidate.task_id = result.task_id; result.candidate_id = candidate.candidate_id; return accept(result);
+    const result = queue(version.project_id, { audio_action: 'regenerate', audio_version_id: version.audio_version_id, audio_sentence_id: key, result: { candidate_id: candidate.candidate_id } }, () => {
+      const asset = makeAudioAsset(version.project_id);
+      Object.assign(candidate, { status: 'ready', asset_id: asset, play_url: playUrl(asset), duration_ms: 4000 });
+      sentence.has_ready_candidates = true;
+    }); candidate.task_id = result.task_id; result.candidate_id = candidate.candidate_id; return accept(result);
   }
   if (resource === 'audio-candidates') {
     const entry = Object.entries(candidates).find(([, list]) => list.some(c => c.candidate_id === key)); if (!entry) return fail('候选不存在', 404);
@@ -181,7 +220,7 @@ export async function dispatch(request: Request): Promise<Response> {
     const result = queue(version.project_id, { audio_action: 'regenerate', script_id: version.script_id, audio_version_id: version.audio_version_id, audio_sentence_id: sentence.audio_sentence_id, stage: 'merging', result: { candidate_id: key } }, task => {
       candidate.status = 'accepted'; candidate.is_current = true; candidate.decided_at = now();
       sentence.current_asset_id = candidate.asset_id; sentence.play_url = playUrl(candidate.asset_id!); sentence.duration_ms = candidate.duration_ms;
-      version.selection_revision++; version.current_asset_id = id('merged'); version.play_url = playUrl(version.current_asset_id); version.download_url = `/api/audio-assets/${version.current_asset_id}/download`; version.updated_at = now();
+      version.selection_revision++; version.current_asset_id = makeAudioAsset(version.project_id); version.play_url = playUrl(version.current_asset_id); version.download_url = `/api/audio-assets/${version.current_asset_id}/download`; version.updated_at = now();
       for (const item of items[1]) {
         for (const other of candidates[item.audio_sentence_id] ?? []) {
           if (other !== candidate) { other.is_stale = true; other.is_current = other.asset_id === item.current_asset_id; }
@@ -195,6 +234,7 @@ export async function dispatch(request: Request): Promise<Response> {
     return accept(result);
   }
   if (resource === 'audio-assets') {
+    if (!assetProjects.has(key)) return fail('音频不存在', 404);
     const data = wav(key); const range = request.headers.get('range'); const match = range?.match(/^bytes=(\d+)-(\d*)$/); const start = match ? Number(match[1]) : 0; const end = match && match[2] ? Math.min(Number(match[2]), data.byteLength - 1) : data.byteLength - 1;
     if (start >= data.byteLength || end < start) return new HttpResponse(null, { status: 416, headers: { 'Content-Range': `bytes */${data.byteLength}` } });
     return new HttpResponse(data.slice(start, end + 1), { status: match ? 206 : 200, headers: { 'Content-Type': 'audio/wav', 'Accept-Ranges': 'bytes', 'Content-Length': String(end - start + 1), ...(match ? { 'Content-Range': `bytes ${start}-${end}/${data.byteLength}` } : {}), ...(action === 'download' ? { 'Content-Disposition': 'attachment; filename="textcast-demo.wav"' } : {}) } });
@@ -203,6 +243,6 @@ export async function dispatch(request: Request): Promise<Response> {
 }
 function completeAudio(versionId: string) {
   const version = versions.find(v => v.audio_version_id === versionId)!;
-  Object.assign(version, { status: 'ready', current_asset_id: id('asset'), updated_at: now() }); version.play_url = playUrl(version.current_asset_id!); version.download_url = `/api/audio-assets/${version.current_asset_id}/download`;
+  Object.assign(version, { status: 'ready', current_asset_id: makeAudioAsset(version.project_id), updated_at: now() }); version.play_url = playUrl(version.current_asset_id!); version.download_url = `/api/audio-assets/${version.current_asset_id}/download`;
   for (const sentence of sentences[versionId]) Object.assign(sentence, { status: 'succeeded', error_message: null });
 }

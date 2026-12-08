@@ -20,16 +20,32 @@ from app.services.views import accepted, owned_script
 MAX_UPLOAD = 10 * 1024 * 1024
 
 
+def _reference_format(content):
+    if content.startswith(b"RIFF") and content[8:12] == b"WAVE":
+        return "wav"
+    if content.startswith(b"ID3") or (len(content) > 1 and content[0] == 255 and content[1] & 224 == 224):
+        return "mp3"
+    if content.startswith(b"\x1a\x45\xdf\xa3"):
+        return "webm"
+    if content.startswith(b"OggS"):
+        return "ogg"
+    if content[4:8] == b"ftyp":
+        return "mov"
+    raise BusinessError("INVALID_REFERENCE", "仅接受可解码的 WAV、MP3、WebM、Ogg 或 MP4 录音", 422)
+
+
 def normalize_reference(content, settings):
     if not content or len(content) > MAX_UPLOAD:
         raise BusinessError("INVALID_REFERENCE", "录音不能为空且不能超过 10 MiB", 422)
-    kind = "wav" if content.startswith(b"RIFF") and content[8:12] == b"WAVE" else "mp3"
-    if kind == "mp3" and not (content.startswith(b"ID3") or content[0] == 255 and len(content) > 1 and content[1] & 224 == 224):
-        raise BusinessError("INVALID_REFERENCE", "仅接受可解码的 WAV/MP3 录音", 422)
+    kind = _reference_format(content)
+    input_args = ["-protocol_whitelist", "pipe", "-f", kind, "-i", "pipe:0"]
+    if kind == "mov":
+        # MP4 metadata can follow the audio. Cache stdin for seeking without allowing file or network URLs.
+        input_args = ["-protocol_whitelist", "cache,pipe", "-read_ahead_limit", str(MAX_UPLOAD),
+                      "-f", kind, "-enable_drefs", "0", "-i", "cache:pipe:0"]
     try:
-        # Force input format and pipe-only protocols: uploaded playlists cannot fetch URLs.
         result = subprocess.run([settings.ffmpeg_binary, "-hide_banner", "-loglevel", "error", "-nostdin",
-            "-protocol_whitelist", "pipe", "-f", kind, "-i", "pipe:0", "-t", "30.1", "-ac", "1", "-ar", "24000",
+            *input_args, "-vn", "-t", "30.1", "-ac", "1", "-ar", "24000",
             "-f", "s16le", "pipe:1"], input=content, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20, check=True)
     except FileNotFoundError as exc:
         raise BusinessError("TTS_ENCODER_UNAVAILABLE", "需先配置 FFmpeg", 503) from exc

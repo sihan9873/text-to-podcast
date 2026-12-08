@@ -1,6 +1,7 @@
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Path, Request, Response
+from fastapi.concurrency import run_in_threadpool
 from pydantic import Field, StringConstraints, field_validator
 from sqlalchemy import select
 
@@ -43,13 +44,14 @@ class Preview(Input):
 
 @router.post("/voice-references", status_code=201)
 async def upload(request: Request, session: SessionDep, user: UserDep):
-    # Raw WAV/MP3 upload avoids multipart parsers and buffers at most 10 MiB.
+    # Raw audio avoids multipart parsers and buffers at most 10 MiB.
     content = bytearray()
     async for chunk in request.stream():
         if len(content) + len(chunk) > voices.MAX_UPLOAD:
             raise BusinessError("UPLOAD_TOO_LARGE", "录音不能超过 10 MiB", 413)
         content.extend(chunk)
-    return envelope(request, voices.upload_reference(session, user, bytes(content), request.app.state.settings))
+    result = await run_in_threadpool(voices.upload_reference, session, user, bytes(content), request.app.state.settings)
+    return envelope(request, result)
 
 
 @router.post("/voice-profiles", status_code=201)

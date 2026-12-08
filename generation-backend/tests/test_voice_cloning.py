@@ -3,6 +3,7 @@ import io
 import json
 import math
 import struct
+import subprocess
 import wave
 
 import pytest
@@ -127,6 +128,28 @@ def test_bad_recordings_and_authorization(env):
     assert c.post("/api/v1/voice-profiles", json={"name": "x", "reference_asset_id": 1,
         "reference_text": "文本", "authorized": 1}).status_code == 422
     assert c.post("/api/v1/voice-references", content=recording(), headers={"Origin": "https://evil.example"}).status_code == 403
+
+
+@pytest.mark.parametrize(("container", "codec"), [("webm", "libopus"), ("ogg", "libopus"), ("mp4", "aac")])
+def test_browser_recording_upload_creates_wav_reference(env, tmp_path, container, codec):
+    app, client, _, _ = env
+    source = tmp_path / f"microphone.{container}"
+    subprocess.run([app.state.settings.ffmpeg_binary, "-loglevel", "error", "-f", "wav", "-i", "pipe:0",
+                    "-c:a", codec, str(source)], input=recording(), check=True)
+    uploaded = client.post("/api/v1/voice-references", content=source.read_bytes(),
+                           headers={"Content-Type": "application/octet-stream"})
+    assert uploaded.status_code == 201, uploaded.text
+    reference = uploaded.json()["data"]
+    assert 3900 <= reference["duration_ms"] <= 4100
+    with app.state.database.sessions() as session:
+        asset = session.get(Asset, reference["asset_id"])
+        path = app.state.settings.voice_reference_dir / asset.metadata_json["reference_key"]
+    assert path.suffix == ".wav"
+    with wave.open(str(path), "rb") as wav:
+        assert (wav.getnchannels(), wav.getsampwidth(), wav.getframerate()) == (1, 2, 24000)
+    created = client.post("/api/v1/voice-profiles", json={"name": "麦克风录音", "reference_asset_id": reference["asset_id"],
+        "reference_text": "这是录音中的原话。", "authorized": True})
+    assert created.status_code == 201, created.text
 
 
 def test_cross_user_isolation_and_disable(env):

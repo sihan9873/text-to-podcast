@@ -27,13 +27,31 @@ function page<T>(items: T[], url: URL) {
   const p = Math.max(1, Number(url.searchParams.get('page')) || 1); const size = Math.min(100, Math.max(1, Number(url.searchParams.get('page_size')) || 20));
   return { items: items.slice((p - 1) * size, p * size), page: p, page_size: size, total: items.length };
 }
-function wav(asset = '') {
-  const frequency = 220 + [...asset].reduce((sum, char) => sum + char.charCodeAt(0), 0) % 440;
-  const rate = 8000, count = rate * 4; const data = new ArrayBuffer(44 + count * 2); const view = new DataView(data);
-  const text = (offset: number, value: string) => [...value].forEach((c, i) => view.setUint8(offset + i, c.charCodeAt(0)));
-  text(0, 'RIFF'); view.setUint32(4, 36 + count * 2, true); text(8, 'WAVE'); text(12, 'fmt '); view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true); view.setUint32(24, rate, true); view.setUint32(28, rate * 2, true); view.setUint16(32, 2, true); view.setUint16(34, 16, true); text(36, 'data'); view.setUint32(40, count * 2, true);
-  for (let i = 0; i < count; i++) view.setInt16(44 + i * 2, Math.sin(2 * Math.PI * frequency * i / rate) * 1800 * Math.min(1, i / 400, (count - i) / 400), true);
-  return data;
+const demoAudioUrl = new URL('./data/录音.m4a', import.meta.url).href;
+const candidateAudioUrl = new URL('./data/候选句.m4a', import.meta.url).href;
+const sentenceAudioUrls: Record<string, string> = {
+  sentence_demo_default: new URL('./data/默认语音.m4a', import.meta.url).href,
+  sentence_demo_1: new URL('./data/Sentence1.m4a', import.meta.url).href,
+  sentence_demo_2: new URL('./data/Sentence2.m4a', import.meta.url).href,
+  sentence_demo_3: new URL('./data/Sentence3.m4a', import.meta.url).href,
+  sentence_demo_4: new URL('./data/Sentence4.m4a', import.meta.url).href,
+  sentence_demo_5: new URL('./data/Sentence5.m4a', import.meta.url).href,
+};
+const demoAudio = new Map<string, Promise<ArrayBuffer>>();
+function loadDemoAudio(asset: string) {
+  const url = sentenceAudioUrls[asset] ?? (asset.startsWith('candidate_') ? candidateAudioUrl : demoAudioUrl);
+  let audio = demoAudio.get(url);
+  if (!audio) {
+    audio = fetch(url).then(response => {
+      if (!response.ok) throw new Error('Failed to load mock audio');
+      return response.arrayBuffer();
+    }).catch(error => {
+      demoAudio.delete(url);
+      throw error;
+    });
+    demoAudio.set(url, audio);
+  }
+  return audio;
 }
 export async function dispatch(request: Request): Promise<Response> {
   advance();
@@ -141,7 +159,7 @@ export async function dispatch(request: Request): Promise<Response> {
     if (body.expected_selection_revision !== version.selection_revision) return fail('音频版本已变化，请刷新', 409);
     const candidate = { candidate_id: id('candidate'), task_id: '', status: 'pending' as const, base_asset_id: sentence.current_asset_id!, base_selection_revision: version.selection_revision, asset_id: null, play_url: null, duration_ms: null, is_current: false, is_stale: false, created_at: now(), decided_at: null };
     list.unshift(candidate);
-    const result = queue(version.project_id, { audio_action: 'regenerate', audio_version_id: version.audio_version_id, audio_sentence_id: key, result: { candidate_id: candidate.candidate_id } }, () => { Object.assign(candidate, { status: 'ready', asset_id: id('asset'), play_url: playUrl(candidate.asset_id ?? 'candidate'), duration_ms: 4000 }); sentence.has_ready_candidates = true; }); candidate.task_id = result.task_id; result.candidate_id = candidate.candidate_id; return accept(result);
+    const result = queue(version.project_id, { audio_action: 'regenerate', audio_version_id: version.audio_version_id, audio_sentence_id: key, result: { candidate_id: candidate.candidate_id } }, () => { const asset = id('candidate_asset'); Object.assign(candidate, { status: 'ready', asset_id: asset, play_url: playUrl(asset), duration_ms: 4000 }); sentence.has_ready_candidates = true; }); candidate.task_id = result.task_id; result.candidate_id = candidate.candidate_id; return accept(result);
   }
   if (resource === 'audio-candidates') {
     const entry = Object.entries(candidates).find(([, list]) => list.some(c => c.candidate_id === key)); if (!entry) return fail('候选不存在', 404);
@@ -176,9 +194,9 @@ export async function dispatch(request: Request): Promise<Response> {
     return accept(result);
   }
   if (resource === 'audio-assets') {
-    const data = wav(key); const range = request.headers.get('range'); const match = range?.match(/^bytes=(\d+)-(\d*)$/); const start = match ? Number(match[1]) : 0; const end = match && match[2] ? Math.min(Number(match[2]), data.byteLength - 1) : data.byteLength - 1;
+    const data = await loadDemoAudio(key); const range = request.headers.get('range'); const match = range?.match(/^bytes=(\d+)-(\d*)$/); const start = match ? Number(match[1]) : 0; const end = match && match[2] ? Math.min(Number(match[2]), data.byteLength - 1) : data.byteLength - 1;
     if (start >= data.byteLength || end < start) return new HttpResponse(null, { status: 416, headers: { 'Content-Range': `bytes */${data.byteLength}` } });
-    return new HttpResponse(data.slice(start, end + 1), { status: match ? 206 : 200, headers: { 'Content-Type': 'audio/wav', 'Accept-Ranges': 'bytes', 'Content-Length': String(end - start + 1), ...(match ? { 'Content-Range': `bytes ${start}-${end}/${data.byteLength}` } : {}), ...(action === 'download' ? { 'Content-Disposition': 'attachment; filename="textcast-demo.wav"' } : {}) } });
+    return new HttpResponse(data.slice(start, end + 1), { status: match ? 206 : 200, headers: { 'Content-Type': 'audio/mp4', 'Accept-Ranges': 'bytes', 'Content-Length': String(end - start + 1), ...(match ? { 'Content-Range': `bytes ${start}-${end}/${data.byteLength}` } : {}), ...(action === 'download' ? { 'Content-Disposition': 'attachment; filename="textcast-demo.m4a"' } : {}) } });
   }
   return fail(`未实现的模拟接口：${method} ${url.pathname}`, 404);
 }

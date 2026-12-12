@@ -1,4 +1,4 @@
-// src/app/Auth.tsx
+﻿// src/app/Auth.tsx
 import * as React from "react"
 import { useLocation, useNavigate, useSearchParams } from "react-router-dom"
 import { safeRedirect } from '@/components/auth/session'
@@ -171,24 +171,24 @@ export default function AuthPage() {
 
   return (
     <div className="relative isolate flex min-h-screen items-center justify-center overflow-hidden bg-background px-4 py-10">
-      <SoundWaveBackdrop />
+      <SoundWaveBackdrop mode={mode} />
       <div className="w-full max-w-md space-y-6">
         {/* Brand */}
         <div className="flex flex-col items-center gap-2 text-center">
           <span className="flex size-12 items-center justify-center rounded-xl bg-primary/10 text-primary">
             <Mic className="size-6" />
           </span>
-          <h1 className="text-2xl font-semibold tracking-tight">TextCast</h1>
+          <h1 className="text-2xl font-semibold tracking-tight">TextCast<span aria-hidden="true" className="text-primary">.</span></h1>
           <p className="text-sm text-muted-foreground">
             文字转播客系统
           </p>
         </div>
 
         {/* Card */}
-        <AppCard>
+        <AppCard className="auth-glass-card border-muted-foreground/50 bg-card/25">
           <AppCardContent className="p-6">
             {/* Tab */}
-            <div className="mb-5 grid grid-cols-2 gap-1 rounded-lg bg-secondary p-1">
+            <div className="mb-5 grid grid-cols-2 gap-1 rounded-lg bg-[hsl(240_5%_16%)] p-1">
               {(["login", "register"] as Mode[]).map((m) => (
                 <button
                   key={m}
@@ -199,7 +199,7 @@ export default function AuthPage() {
                     "rounded-md px-3 py-1.5 text-sm font-medium transition-colors",
                     mode === m
                       ? "bg-background text-foreground shadow-sm"
-                      : "text-muted-foreground hover:text-foreground",
+                      : "bg-transparent text-muted-foreground hover:bg-[hsl(240_5%_18%)] hover:text-foreground",
                   )}
                 >
                   {m === "login" ? "登录" : "注册"}
@@ -410,3 +410,11 @@ function inputClass(hasError: boolean): string {
       : "border-input focus-visible:border-primary/60",
   )
 }
+
+
+
+
+
+
+
+

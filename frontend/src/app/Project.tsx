@@ -7,6 +7,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query"
 
 import { cn } from "@/lib/utils"
 import { AppButton } from "@/components/common/AppButton"
+import { AppStepper } from "@/components/common/AppStepper"
 import { AppCard, AppCardContent } from "@/components/common/AppCard"
 
 import {
@@ -377,6 +378,9 @@ export default function ProjectPage({ projectId, onNavigate }: ProjectPageProps)
   const { data: audioSummary } = useQuery({
     queryKey: ["audio-versions", projectId, "summary"],
     queryFn: () => audioApi.listVersions(projectId, { page: 1, page_size: 1 }),
+    refetchInterval: (query) => query.state.data?.items.some(
+      (version) => version.status === "queued" || version.status === "running",
+    ) ? 2000 : false,
   })
 
   const { latestByScript, loading: audioLoading } = useLatestAudioByScript(
@@ -493,6 +497,8 @@ export default function ProjectPage({ projectId, onNavigate }: ProjectPageProps)
 
   const hasSource = project.source_submitted
   const hasVersions = scripts.length > 0
+  const latestAudio = audioSummary?.items[0] ?? project.latest_audio
+  const progressStep = !hasSource ? 0 : !confirmedScript ? 1 : latestAudio?.status === "ready" ? 3 : 2
 
   return (
     <div className="mx-auto max-w-5xl space-y-6">
@@ -513,6 +519,16 @@ export default function ProjectPage({ projectId, onNavigate }: ProjectPageProps)
           </p>
         </div>
       </div>
+
+      <AppStepper
+            className="py-4"
+            current={progressStep}
+            steps={[
+              { label: "原文", description: hasSource ? "已提交" : "待提交" },
+              { label: "脚本", description: confirmedScript ? "已确认" : isGenerating ? "生成中" : hasVersions ? "待确认" : "待生成" },
+              { label: "音频", description: latestAudio?.status === "ready" ? "已完成" : latestAudio?.status === "running" || latestAudio?.status === "queued" ? "生成中" : latestAudio?.status === "failed" ? "生成失败" : "待生成" },
+            ]}
+      />
 
       {/* 原文 */}
       <AppCard>

@@ -1,4 +1,4 @@
-import { http, newIdempotencyKey } from './client';
+import { ApiError, http, newIdempotencyKey } from './client';
 import type { Paginated, TaskAccepted, TaskDetail, TaskListParams } from './types';
 
 export const tasksApi = {
@@ -6,8 +6,16 @@ export const tasksApi = {
   detail: (taskId: string) => http.get<TaskDetail>(`/tasks/${taskId}`),
 
   /** T-02 项目任务列表 */
-  listByProject: (projectId: string, params?: TaskListParams) =>
-    http.get<Paginated<TaskDetail>>(`/projects/${projectId}/tasks`, params as Record<string, string | number | undefined>),
+  listByProject: async (projectId: string, params?: TaskListParams) => {
+    const path = `/projects/${projectId}/tasks`;
+    const data = await http.get<Paginated<TaskDetail>>(path, params as Record<string, string | number | undefined>);
+    if (!data || !Array.isArray(data.items) || data.items.some(task =>
+      !task || typeof task.task_id !== 'string' || typeof task.project_id !== 'string' || typeof task.status !== 'string'
+    )) {
+      throw new ApiError('INVALID_RESPONSE', `任务列表返回格式异常：${path}`, 200);
+    }
+    return data;
+  },
 
   /** T-03 重试失败任务（异步，需幂等键） */
   retry: (taskId: string, idempotencyKey = newIdempotencyKey()) =>

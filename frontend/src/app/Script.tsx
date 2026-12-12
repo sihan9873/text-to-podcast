@@ -1,5 +1,6 @@
 // src/Script.tsx
 import * as React from "react"
+import { changedTextRanges } from "@/lib/textChanges"
 import { sentenceMatches, replaceSentenceMatches } from "@/lib/sentenceSearch"
 import { GrammarCheck, GrammarHighlights, useGrammarCheck } from "@/components/common/GrammarCheck"
 import { GenerationEstimate, EstimateNotes, useGenerationConfirmation } from "@/components/common/GenerationConfirmation"
@@ -303,6 +304,42 @@ export default function ScriptPage({
   const [saving, setSaving] = React.useState(false)
   const [confirming, setConfirming] = React.useState(false)
   const [voiceEditorReset, setVoiceEditorReset] = React.useState(0)
+  const draftSnapshot = React.useMemo(() => ({
+    title: draftTitle, summary: draftSummary, sentences: draftSentences, roles: draftRoles,
+  }), [draftTitle, draftSummary, draftSentences, draftRoles])
+  const undoHistory = React.useRef<typeof draftSnapshot[]>([])
+  const previousDraft = React.useRef(draftSnapshot)
+  const historyScript = React.useRef(script)
+  const restoringDraft = React.useRef(false)
+  const composingDraft = React.useRef(false)
+  const [undoCount, setUndoCount] = React.useState(0)
+
+  React.useLayoutEffect(() => {
+    if (historyScript.current !== script) {
+      undoHistory.current = []
+      historyScript.current = script
+    } else if (composingDraft.current) {
+      return
+    } else if (!restoringDraft.current && JSON.stringify(previousDraft.current) !== JSON.stringify(draftSnapshot)) {
+      undoHistory.current.push(previousDraft.current)
+    }
+    restoringDraft.current = false
+    previousDraft.current = draftSnapshot
+    setUndoCount(undoHistory.current.length)
+  }, [script, draftSnapshot])
+
+  const undoEdit = () => {
+    if (saving || confirming || composingDraft.current || !script?.editable || script.status !== "draft") return
+    const previous = undoHistory.current.pop()
+    if (!previous) return
+    restoringDraft.current = true
+    setDraftTitle(previous.title)
+    setDraftSummary(previous.summary)
+    setDraftSentences(previous.sentences)
+    setDraftRoles(previous.roles)
+    setVoiceEditorReset(v => v + 1)
+    setReplaceNotice("")
+  }
 
 
 
@@ -372,7 +409,6 @@ export default function ScriptPage({
   }, [script, draftSentences, searchQuery, caseSensitive])
   const replaceAll = () => {
     if (!script || !isEditable || saving || confirming || !searchQuery || !searchResults.count) return
-    if (!window.confirm(`将替换 ${searchResults.sentences.length} 句中的 ${searchResults.count} 处匹配，确定？`)) return
     setDraftSentences(previous => {
       const next = { ...previous }
       for (const sentence of script.sentences) {
@@ -478,6 +514,13 @@ export default function ScriptPage({
   }, [isDirty])
   React.useEffect(() => {
     const h = (e: KeyboardEvent) => {
+      const target = e.target instanceof Element ? e.target : null
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "z"
+        && !e.isComposing && !target?.closest('[role="dialog"]')
+        && (!target?.closest('input, textarea, [contenteditable="true"]') || target.closest('[aria-label="脚本内容"]'))) {
+        e.preventDefault()
+        undoEdit()
+      }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
         e.preventDefault()
         if (isDirty && !saving && !confirming && isEditable) void handleSave()
@@ -560,6 +603,10 @@ const actions = (
   <div className="flex flex-wrap items-center gap-2">
     {isEditable && (
       <>
+        <AppButton variant="ghost" size="sm" onClick={undoEdit} disabled={!undoCount || saving || confirming} title="撤销上一步修改（Ctrl+Z / ⌘Z）">
+          <Undo2 />撤销
+          <kbd className="ml-1 hidden rounded bg-foreground/10 px-1 font-mono text-[10px] md:inline">Ctrl Z</kbd>
+        </AppButton>
         <AppButton variant="ghost" size="sm" onClick={discardDrafts} disabled={!isDirty || saving}>
           <Undo2 />放弃
         </AppButton>
@@ -883,6 +930,12 @@ const actions = (
             tabIndex={0}
             role="region"
             aria-label="脚本内容"
+            onCompositionStartCapture={() => { composingDraft.current = true }}
+            onCompositionEndCapture={() => {
+              composingDraft.current = false
+              // Ensure the committed IME text is recorded as one undo step.
+              setDraftSentences(previous => ({ ...previous }))
+            }}
             className={cn(
               "min-h-0 flex-1 space-y-5 overflow-y-auto overscroll-contain break-words p-5",
               regionFocus,
@@ -893,10 +946,10 @@ const actions = (
 <div className="space-y-1">
   <input value={draftTitle} onChange={e => setDraftTitle(e.target.value)} placeholder="脚本标题"
     aria-label="脚本标题" disabled={saving || confirming} aria-invalid={!draftTitle.trim()}
-    className={cn(ghostInput, "py-1.5 text-xl font-semibold tracking-tight aria-[invalid=true]:ring-2 aria-[invalid=true]:ring-destructive/40")} />
+    className={cn(ghostInput, draftTitle !== script.title && "bg-amber-500/15 ring-1 ring-amber-500/40", "py-1.5 text-xl font-semibold tracking-tight aria-[invalid=true]:ring-2 aria-[invalid=true]:ring-destructive/40")} />
   <textarea value={draftSummary} onChange={e => setDraftSummary(e.target.value)} placeholder="添加简介（可选）"
     aria-label="脚本简介" disabled={saving || confirming} rows={2}
-    className={cn(ghostInput, "resize-none py-1 text-sm leading-relaxed text-muted-foreground")} />
+    className={cn(ghostInput, draftSummary !== (script.summary ?? "") && "bg-amber-500/15 ring-1 ring-amber-500/40", "resize-none py-1 text-sm leading-relaxed text-muted-foreground")} />
 </div>
             ) : (
               script.summary && (
@@ -1037,6 +1090,7 @@ const SentenceRow = React.memo(function SentenceRow({
           <span className={cn("text-xs font-semibold", tone?.text ?? "text-muted-foreground")}>
             {role?.name ?? "未知角色"}
           </span>
+          {value !== sentence.text && <span className="text-[10px] text-amber-600 dark:text-amber-400">已修改</span>}
           <span className="rounded bg-secondary/60 px-1.5 py-px font-mono text-[10px] tabular-nums text-muted-foreground opacity-70 group-focus-within:opacity-100">
             #{sentence.sequence}
           </span>
@@ -1059,6 +1113,7 @@ const SentenceRow = React.memo(function SentenceRow({
         </div>
 
         <div className="relative">
+        <ChangedTextHighlights original={sentence.text} value={value} />
         <GrammarHighlights text={value} matches={grammar.matches} />
         <textarea
           ref={ref}
@@ -1104,6 +1159,20 @@ const SentenceRow = React.memo(function SentenceRow({
 // ============================================================
 // Helpers
 // ============================================================
+
+function ChangedTextHighlights({ original, value }: { original: string; value: string }) {
+  const ranges = React.useMemo(() => changedTextRanges(original, value), [original, value])
+  if (!ranges.length) return null
+  const pieces: React.ReactNode[] = []
+  let cursor = 0
+  for (const [start, end] of ranges) {
+    pieces.push(value.slice(cursor, start))
+    pieces.push(<mark key={start} className="bg-yellow-300/50 text-transparent dark:bg-yellow-400/35">{value.slice(start, end)}</mark>)
+    cursor = end
+  }
+  pieces.push(value.slice(cursor), "\n")
+  return <div aria-hidden="true" className="pointer-events-none absolute inset-0 whitespace-pre-wrap break-words text-sm leading-relaxed text-transparent" style={{ overflowWrap: "break-word" }}>{pieces}</div>
+}
 
 function voiceConfigEqual(a: VoiceConfig, b: VoiceConfig): boolean {
   return (

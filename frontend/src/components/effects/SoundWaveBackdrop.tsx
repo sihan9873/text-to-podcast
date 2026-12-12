@@ -24,8 +24,15 @@ function readPrimary(): HSL {
 
 const hsla = ([h, s, l]: HSL, a: number) => `hsla(${h}, ${s}%, ${l}%, ${a})`
 
-export function SoundWaveBackdrop({ className }: { className?: string }) {
+export function SoundWaveBackdrop({ className, mode = "login" }: { className?: string; mode?: "login" | "register" }) {
   const canvasRef = React.useRef<HTMLCanvasElement>(null)
+  const targetMix = React.useRef(mode === "register" ? 1 : 0)
+  const refreshTheme = React.useRef<(() => void) | null>(null)
+
+  React.useEffect(() => {
+    targetMix.current = mode === "register" ? 1 : 0
+    refreshTheme.current?.()
+  }, [mode])
 
   React.useEffect(() => {
     const canvas = canvasRef.current
@@ -34,12 +41,27 @@ export function SoundWaveBackdrop({ className }: { className?: string }) {
     if (!ctx) return
 
     const primary = readPrimary()
-    const palette: HSL[] = [
+    const loginPalette: HSL[] = [
       primary,
       [320, 90, 76],
       [265, 85, 70],
       [195, 90, 68],
     ]
+
+    const registerPalette: HSL[] = [loginPalette[3], [209, 90, 76], [285, 85, 70], primary]
+    const palette: HSL[] = loginPalette.map(color => [...color])
+    let themeMix = targetMix.current
+    const updatePalette = () => {
+      for (let i = 0; i < palette.length; i++) {
+        const from = loginPalette[i], to = registerPalette[i]
+        const hueDelta = ((to[0] - from[0] + 540) % 360) - 180
+        palette[i] = [
+          (from[0] + hueDelta * themeMix + 360) % 360,
+          from[1] + (to[1] - from[1]) * themeMix,
+          from[2] + (to[2] - from[2]) * themeMix,
+        ]
+      }
+    }
 
     const motionQuery = window.matchMedia("(prefers-reduced-motion: reduce)")
     let reduced = motionQuery.matches
@@ -64,6 +86,93 @@ export function SoundWaveBackdrop({ className }: { className?: string }) {
     }
 
     // ---------- layers ----------
+
+    // Deterministic seeds keep particles stable across renders and resizes.
+    const particles = Array.from({ length: 54 }, (_, i) => ({
+      x: ((i * 73 + 19) % 101) / 101,
+      y: ((i * 47 + 31) % 103) / 103,
+      speed: 0.008 + (i % 5) * 0.002,
+      size: 0.7 + (i % 3) * 0.45,
+      phase: i * 2.399,
+    }))
+
+    const drawAtmosphere = (t: number) => {
+      ctx.save()
+      ctx.globalCompositeOperation = "lighter"
+      // Slow, broad pools of color behind the sharper signal layers.
+      for (let i = 0; i < 3; i++) {
+        const x = w * (0.15 + i * 0.35 + Math.sin(t * 0.09 + i * 2) * 0.07)
+        const y = h * (0.25 + Math.cos(t * 0.07 + i * 2.3) * 0.18)
+        const radius = Math.min(w * 0.48, h * 0.65, 560)
+        const glow = ctx.createRadialGradient(x, y, 0, x, y, radius)
+        glow.addColorStop(0, hsla(palette[i], 0.10))
+        glow.addColorStop(0.45, hsla(palette[i], 0.045))
+        glow.addColorStop(1, hsla(palette[i], 0))
+        ctx.fillStyle = glow
+        ctx.fillRect(x - radius, y - radius, radius * 2, radius * 2)
+      }
+
+      // Each group holds its position for one slow lifecycle. A new seed is
+      // used only after it has faded fully, so positions never jump visibly.
+      const random = (seed: number) => {
+        const value = Math.sin(seed * 127.1 + 311.7) * 43758.5453
+        return value - Math.floor(value)
+      }
+      const groups = w < 640 ? 2 : 3
+      for (let group = 0; group < groups; group++) {
+        const duration = 20 + group * 3
+        const elapsed = t + group * 8
+        const cycle = Math.floor(elapsed / duration)
+        const phase = (elapsed % duration) / duration
+        // Leave a short quiet interval between appearances.
+        const life = Math.min(1, phase / 0.88)
+        const fade = Math.sin(life * Math.PI) ** 2
+        if (fade < 0.001) continue
+        const seed = cycle * 17 + group * 101
+        const radius = Math.min(w * 0.2, h * 0.23) * (0.65 + random(seed + 3) * 0.35)
+        const x = radius + random(seed + 1) * Math.max(0, w - radius * 2)
+        const y = radius + random(seed + 2) * Math.max(0, h - radius * 2)
+        const color = palette[group % palette.length]
+        const quiet = Math.abs(x - w / 2) < 240 ? 0.45 : 1
+        for (let ring = 0; ring < 3; ring++) {
+          const r = radius * (0.25 + ring * 0.22 + life * 0.28)
+          ctx.strokeStyle = hsla(color, fade * quiet * (0.17 - ring * 0.03))
+          ctx.lineWidth = 0.8
+          ctx.beginPath()
+          ctx.arc(x, y, r, 0, Math.PI * 2)
+          ctx.stroke()
+        }
+        const angle = t * 0.18 + group * Math.PI
+        const orbit = radius * (0.47 + life * 0.28)
+        ctx.fillStyle = hsla(color, 0.45 * fade * quiet)
+        ctx.beginPath()
+        ctx.arc(x + Math.cos(angle) * orbit, y + Math.sin(angle) * orbit, 2, 0, Math.PI * 2)
+        ctx.fill()
+      }
+
+      const count = w < 640 ? 22 : particles.length
+      for (let i = 0; i < count; i++) {
+        const p = particles[i]
+        const x = (p.x + Math.sin(t * 0.12 + p.phase) * 0.025) * w
+        const y = ((p.y - t * p.speed % 1 + 1) % 1) * h
+        // Dim particles near the central form and fade at the viewport edges.
+        const edge = Math.min(1, y / 80, (h - y) / 80)
+        const quiet = Math.abs(x - w / 2) < 240 ? 0.2 : 1
+        const alpha = (0.18 + 0.16 * Math.sin(t * 0.6 + p.phase) ** 2) * edge * quiet
+        ctx.fillStyle = hsla(palette[i % 4], alpha)
+        ctx.beginPath()
+        ctx.arc(x, y, p.size, 0, Math.PI * 2)
+        ctx.fill()
+        if (i % 4 === 0) {
+          ctx.strokeStyle = hsla(palette[i % 4], alpha * 0.35)
+          ctx.beginPath()
+          ctx.moveTo(x, y + 4)
+          ctx.lineTo(x - 2, y + 18)
+          ctx.stroke()
+        }
+      }
+      ctx.restore()
+    }
 
     const drawSignal = (t: number) => {
       ctx.save()
@@ -303,6 +412,8 @@ export function SoundWaveBackdrop({ className }: { className?: string }) {
       const dt = Math.min(0.05, last ? (now - last) / 1000 : 0.016)
       last = now
       time += dt
+      // Ease from the current blend, including rapid reversals (about 5 seconds).
+      themeMix += (targetMix.current - themeMix) * (1 - Math.exp(-dt / 1.6))
 
       // ease pointer
       pointer.x += (pointer.tx - pointer.x) * Math.min(1, dt * 6)
@@ -315,8 +426,11 @@ export function SoundWaveBackdrop({ className }: { className?: string }) {
     }
 
     const render = (t: number) => {
+      if (reduced) themeMix = targetMix.current
+      updatePalette()
       ctx.globalCompositeOperation = "source-over"
       ctx.clearRect(0, 0, w, h)
+      drawAtmosphere(t)
       drawSignal(t)
       drawBars(t)
       ctx.globalCompositeOperation = "source-over"
@@ -351,6 +465,7 @@ export function SoundWaveBackdrop({ className }: { className?: string }) {
       else start()
     }
 
+    refreshTheme.current = () => { if (reduced) render(6) }
     resize()
     const ro = new ResizeObserver(() => {
       resize()
@@ -368,6 +483,7 @@ export function SoundWaveBackdrop({ className }: { className?: string }) {
     document.addEventListener("visibilitychange", onVisibility)
 
     return () => {
+      refreshTheme.current = null
       stop()
       ro.disconnect()
       motionQuery.removeEventListener("change", onMotionChange)

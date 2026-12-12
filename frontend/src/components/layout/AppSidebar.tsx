@@ -1,3 +1,4 @@
+import { AppScrollArea } from "@/components/common/AppScrollArea"
 import * as React from "react"
 import {
   BarChart3,
@@ -157,6 +158,7 @@ const AppSidebar = React.forwardRef<HTMLElement, AppSidebarProps>(
           </div>
 
           {/* Navigation */}
+          <AppScrollArea asChild>
           <nav
             aria-label="Main"
             className="min-h-0 flex-1 space-y-6 overflow-y-auto overscroll-contain px-3 py-5"
@@ -268,6 +270,7 @@ const AppSidebar = React.forwardRef<HTMLElement, AppSidebarProps>(
               </div>
             ))}
           </nav>
+          </AppScrollArea>
 
           {/* Collapse toggle (desktop only) */}
           <div className="hidden shrink-0 border-t border-border p-3 lg:block">

@@ -135,7 +135,7 @@ function SegmentColon({ blink }: { blink: boolean }) {
   )
 }
 
-function SevenSegment({
+export function SevenSegment({
   text,
   blink,
   className,
@@ -295,7 +295,7 @@ function LedSpectrum({
  * Small display parts
  * -------------------------------------------------------------------------- */
 
-function Annunciator({ on, children }: { on: boolean; children: React.ReactNode }) {
+export function Annunciator({ on, children }: { on: boolean; children: React.ReactNode }) {
   return (
     <span
       className={cn(
@@ -355,7 +355,7 @@ function Ticker({ text, className }: { text: string; className?: string }) {
 }
 
 /** LED-style bar that is also a real slider (an invisible range input sits on top). */
-function SegmentedSlider({
+export function SegmentedSlider({
   value,
   max,
   step,

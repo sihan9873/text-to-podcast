@@ -3,6 +3,7 @@ import type { ProjectDetail, ScriptDetail, AudioVersionDetail, AudioSentenceItem
 export const now = () => new Date().toISOString();
 export const id = (prefix: string) => `${prefix}_${crypto.randomUUID()}`;
 export const playUrl = (asset: string) => `/api/audio-assets/${asset}/play`;
+const sentenceAsset = (sequence: number) => sequence >= 1 && sequence <= 5 ? `sentence_demo_${sequence}` : 'sentence_demo_default';
 export const roles: RoleProfileItem[] = ['知夏', '林川', '旁白'].map((name, i) => ({ profile_id: `role_${i + 1}`, name, description: ['温暖自然的女主持', '沉稳清晰的男嘉宾', '适合知识解说的中性旁白'][i], tts_provider: 'mock', tts_model: 'demo-tts', voice_id: `voice_${i + 1}`, style: 'natural', speed: 1, extra_params: {}, status: 'enabled', created_at: now(), updated_at: now() }));
 export const projects: ProjectDetail[] = [];
 export const scripts: ScriptDetail[] = [];
@@ -25,7 +26,7 @@ export function makeScript(project: ProjectDetail, selected = roles.slice(0, 2).
 export function makeAudio(script: ScriptDetail, status: AudioVersionDetail['status'] = 'ready') {
   const audio_version_id = id('audio'); const asset = id('asset');
   const version: AudioVersionDetail = { audio_version_id, project_id: script.project_id, version: versions.filter(v => v.project_id === script.project_id).length + 1, script_id: script.script_id, script_version: script.version, script_edit_revision: script.edit_revision, status, selection_revision: 1, current_asset_id: status === 'ready' ? asset : null, duration_ms: 4000 * script.sentences.length, size_bytes: 64044 * script.sentences.length, download_url: `/api/audio-assets/${asset}/download`, play_url: playUrl(asset), script_snapshot: structuredClone(script) as unknown as Record<string, unknown>, config_snapshot: {}, source_script_changed: false, active_tasks: [], created_at: now(), updated_at: now() };
-  sentences[audio_version_id] = script.sentences.map(s => ({ audio_sentence_id: id('audio_sentence'), source_sentence_id: s.sentence_id, sequence: s.sequence, text: s.text, role: script.roles.find(r => r.role_id === s.role_id)!, current_params: {}, status: status === 'ready' ? 'succeeded' : status === 'failed' ? 'failed' : 'queued', current_asset_id: asset, play_url: playUrl(asset), duration_ms: 4000, error_message: status === 'failed' ? '模拟：语音服务暂时不可用，请重试。' : null, has_ready_candidates: false }));
+  sentences[audio_version_id] = script.sentences.map(s => ({ audio_sentence_id: id('audio_sentence'), source_sentence_id: s.sentence_id, sequence: s.sequence, text: s.text, role: script.roles.find(r => r.role_id === s.role_id)!, current_params: {}, status: status === 'ready' ? 'succeeded' : status === 'failed' ? 'failed' : 'queued', current_asset_id: sentenceAsset(s.sequence), play_url: playUrl(sentenceAsset(s.sequence)), duration_ms: 4000, error_message: status === 'failed' ? '模拟：语音服务暂时不可用，请重试。' : null, has_ready_candidates: false }));
   versions.unshift(version); projects.find(p => p.project_id === script.project_id)!.latest_audio = version; return version;
 }
 const demos = [

@@ -1,3 +1,4 @@
+import { AppScrollArea } from "@/components/common/AppScrollArea"
 // src/App.tsx
 import * as React from "react"
 import {
@@ -37,7 +38,7 @@ import { AppSidebar } from "@/components/layout/AppSidebar"
 import ProjectPage from "@/app/Project"
 import ScriptPage from "@/app/Script"
 import AudioPage from "@/app/Audio"
-import SentenceAudioPage from "@/app/SentenceAudioPage"
+import SentenceAudioReviewPage from "@/app/SentenceAudioReviewPage"
 import AuthPage from "@/app/Auth"
 
 import {
@@ -174,6 +175,9 @@ function breadcrumbsOf(pathname: string, projects: ProjectListItem[] = []) {
     if (segments[4] === "audio") {
       const audioHref = `${scriptHref}/audio`
       crumbs.push({ label: "音频", href: audioHref })
+      if (segments[5] && segments[6] === "review") {
+        crumbs.push({ label: "逐句试听", href: `${audioHref}/${segments[5]}/review` })
+      }
       if (segments[5] && segments[6] === "sentences") {
         crumbs.push({ label: "逐句试听", href: `${audioHref}/${segments[5]}/sentences` })
       }
@@ -217,7 +221,7 @@ function AppLayout() {
   React.useEffect(() => {
     const completedProjects = new Set<string>()
     for (const result of projectTasks) {
-      if (!result.isSuccess) continue
+      if (!result.isSuccess || !Array.isArray(result.data?.items)) continue
       for (const task of result.data.items) {
         const previous = previousTaskStatuses.current.get(task.task_id)
         if ((previous === "queued" || previous === "running") && task.status === "succeeded") {
@@ -303,9 +307,11 @@ function AppLayout() {
           onUserClick={logout}
         />
 
-        <main className="min-h-0 min-w-0 overflow-y-auto overscroll-contain p-4 md:p-6 lg:p-8">
+        <AppScrollArea asChild stableGutter>
+          <main className="min-h-0 min-w-0 overflow-y-auto overscroll-contain p-4 md:p-6 lg:p-8">
           <Outlet />
         </main>
+          </AppScrollArea>
       </div>
     </div>
   )
@@ -360,11 +366,11 @@ function ScriptRoute() {
   )
 }
 
-function SentenceAudioRoute() {
+function SentenceAudioReviewRoute() {
   const { projectId, scriptId, versionId } = useParams()
   const navigate = useNavigate()
   if (!projectId || !scriptId || !versionId) return <NotFound onNavigate={navigate} />
-  return <SentenceAudioPage key={versionId} projectId={projectId} scriptId={scriptId} versionId={versionId} onNavigate={navigate} />
+  return <SentenceAudioReviewPage key={versionId} projectId={projectId} scriptId={scriptId} versionId={versionId} onNavigate={navigate} />
 }
 
 function AudioRoute() {
@@ -816,7 +822,8 @@ export default function App() {
           path="projects/:projectId/scripts/:scriptId"
           element={<ScriptRoute />}
         />
-        <Route path="projects/:projectId/scripts/:scriptId/audio/:versionId/sentences" element={<SentenceAudioRoute />} />
+        <Route path="projects/:projectId/scripts/:scriptId/audio/:versionId/review" element={<SentenceAudioReviewRoute />} />
+        <Route path="projects/:projectId/scripts/:scriptId/audio/:versionId/sentences" element={<SentenceAudioReviewRoute />} />
         <Route
           path="projects/:projectId/scripts/:scriptId/audio"
           element={<AudioRoute />}

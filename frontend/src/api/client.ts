@@ -124,6 +124,10 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
     // 非 JSON
   }
 
+  if (json && (typeof json !== 'object' || typeof json.code !== 'string' || typeof json.message !== 'string')) {
+    json = null;
+  }
+
   if (!res.ok || (json && json.code !== 'OK')) {
     if (json) {
       throw new ApiError(json.code, json.message, res.status, json.request_id);
@@ -131,8 +135,16 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
     throw new ApiError('INTERNAL_ERROR', res.statusText || '请求失败', res.status);
   }
 
-  // 同步成功返回 data
-  return (json ? json.data : null) as T;
+  // A successful HTTP status is not sufficient: a dev-server HTML fallback,
+  // empty body or malformed envelope must become a query error, not null data.
+  if (!json || typeof json !== 'object' || !Object.hasOwn(json, 'data')) {
+    throw new ApiError(
+      'INVALID_RESPONSE',
+      `接口返回格式异常：${method} ${path}（HTTP ${res.status}，${res.headers.get('content-type') ?? '未知内容类型'}）`,
+      res.status,
+    );
+  }
+  return json.data as T;
 }
 
 async function safeParseError(res: Response): Promise<ApiError> {
